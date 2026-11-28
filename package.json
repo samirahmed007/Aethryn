@@ -6,11 +6,14 @@
   "author": "Samir Uddin Ahmed",
   "scripts": {
     "dev": "next dev",
+    "prebuild": "node scripts/sync-migrations.mjs && node scripts/secret-scan.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "db:generate": "drizzle-kit generate",
+    "db:sync": "node scripts/sync-migrations.mjs",
+    "scan:secrets": "node scripts/secret-scan.mjs",
+    "db:generate": "drizzle-kit generate && node scripts/sync-migrations.mjs",
     "db:migrate": "drizzle-kit migrate",
     "db:studio": "drizzle-kit studio"
   },

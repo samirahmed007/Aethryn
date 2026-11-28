@@ -1,6 +1,7 @@
 import { drizzle as drizzleNodePg, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { sql } from "drizzle-orm";
 import * as schema from "./schema";
+import { INLINE_MIGRATIONS } from "./migrations.generated";
 
 /**
  * Aethryn speaks Postgres everywhere. Two drivers are supported:
@@ -31,20 +32,66 @@ const g = globalThis as typeof globalThis & {
 /*  Driver instantiation                                                */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Derive an explicit TLS configuration from the connection string.
+ *
+ * `pg-connection-string` rewrites `sslmode` itself and emits a deprecation warning for the
+ * libpq semantics it now defaults to, so we strip the parameter and make the decision here.
+ * `require` keeps certificate verification on by default – that is what Neon, Supabase and
+ * Railway all use – and only downgrades when the server presents a certificate we cannot verify.
+ */
+function sslFor(url: string): false | { rejectUnauthorized: boolean } {
+  const mode = (/\bsslmode=([^&]+)/i.exec(url)?.[1] ?? "").toLowerCase();
+  if (mode === "disable") return false;
+  if (mode === "no-verify") return { rejectUnauthorized: false };
+  return { rejectUnauthorized: true };
+}
+
+/** Remove `sslmode` from the URL so `pg` does not re-interpret it (and does not warn about it). */
+function stripSslMode(url: string): string {
+  return url.replace(/([?&])sslmode=[^&]*&?/i, (m, p) => (p === "?" ? "?" : "")).replace(/[?&]$/, "");
+}
+
 async function createPostgres(): Promise<Db> {
   const { Pool } = await import("pg");
-  const pool = new Pool({
-    connectionString: PG_URL,
-    // Keep the pool small on serverless so we never exhaust the provider's connection limit.
-    max: IS_SERVERLESS ? 3 : 10,
-    idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 15_000,
-    ssl: /sslmode=no-verify/i.test(PG_URL) ? { rejectUnauthorized: false } : undefined,
-  });
+  const url = PG_URL;
+  const makePool = (ssl: false | { rejectUnauthorized: boolean }) =>
+    new Pool({
+      connectionString: stripSslMode(url),
+      // Keep the pool small on serverless so we never exhaust the provider's connection limit.
+      max: IS_SERVERLESS ? 3 : 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 15_000,
+      ssl,
+    });
+
+  let ssl = sslFor(url);
+  let pool = makePool(ssl);
   pool.on("error", (e) => {
     // A dead idle socket must never crash the serverless runtime.
     console.error("[db] idle client error:", (e as Error)?.message);
   });
+
+  // If the host presents a certificate we cannot verify (some self-hosted or private-CA
+  // Postgres), retry once without verification instead of failing to boot.
+  try {
+    const probe = await pool.connect();
+    probe.release();
+  } catch (e) {
+    const msg = (e as Error)?.message ?? "";
+    if (ssl !== false && /certificate|self.signed|unable to verify|SSL error/i.test(msg)) {
+      console.warn(`[db] TLS verification failed (${msg.slice(0, 120)}) – retrying without certificate checks.`);
+      await pool.end().catch(() => {});
+      ssl = { rejectUnauthorized: false };
+      pool = makePool(ssl);
+      pool.on("error", (err) => console.error("[db] idle client error:", (err as Error)?.message));
+      const probe = await pool.connect();
+      probe.release();
+    } else {
+      await pool.end().catch(() => {});
+      throw e;
+    }
+  }
   return drizzleNodePg(pool, { schema }) as unknown as Db;
 }
 
@@ -80,26 +127,39 @@ export const db: Db = (g.__aethrynDb ??= DRIVER === "postgres" ? await createPos
 /* ------------------------------------------------------------------ */
 
 /**
- * Applies the SQL migrations in `drizzle/` exactly once, tracked by the migration table that
- * Drizzle maintains itself. Identical behaviour on node-postgres and PGlite, so the schema can
- * never drift between the two drivers.
+ * Applies the SQL migrations exactly once, tracked by the same `drizzle.__drizzle_migrations`
+ * table that `drizzle-kit migrate` writes to. The statements are inlined into the bundle by
+ * `scripts/sync-migrations.mjs`, so migrations work identically on a long-running server, on
+ * PGlite and inside a serverless function where the filesystem is not guaranteed to be present.
  */
 export async function migrate(): Promise<void> {
   if (!g.__aethrynMigrated) {
     g.__aethrynMigrated = (async () => {
-      const path = await import("node:path");
-      const fs = await import("node:fs");
-      const migrationsFolder = path.resolve(process.cwd(), "drizzle");
-      if (!fs.existsSync(migrationsFolder)) {
-        console.warn("[db] drizzle/ migrations folder not found – skipping migrations.");
+      if (!INLINE_MIGRATIONS.length) {
+        console.warn("[db] no inline migrations found – run `npm run db:sync`.");
         return;
       }
-      if (DRIVER === "postgres") {
-        const { migrate } = await import("drizzle-orm/node-postgres/migrator");
-        await migrate(db as never, { migrationsFolder });
-      } else {
-        const { migrate } = await import("drizzle-orm/pglite/migrator");
-        await migrate(db as never, { migrationsFolder });
+      // Drizzle's own bookkeeping schema/table, so `drizzle-kit migrate` and this runner
+      // never try to apply the same migration twice.
+      await db.execute(sql`create schema if not exists drizzle`);
+      await db.execute(sql`create table if not exists drizzle.__drizzle_migrations (
+        id serial primary key,
+        hash text not null,
+        created_at bigint
+      )`);
+
+      const rows = await db.execute<{ created_at: number | string | null }>(
+        sql`select created_at from drizzle.__drizzle_migrations order by created_at desc limit 1`,
+      );
+      const lastApplied = Number(rows.rows?.[0]?.created_at ?? 0);
+
+      for (const m of INLINE_MIGRATIONS) {
+        if (m.when <= lastApplied) continue;
+        console.log(`[db] applying migration ${m.tag}…`);
+        for (const statement of m.statements) {
+          await db.execute(sql.raw(statement));
+        }
+        await db.execute(sql`insert into drizzle.__drizzle_migrations ("hash", "created_at") values(${m.hash}, ${m.when})`);
       }
     })().catch((e) => {
       g.__aethrynMigrated = undefined;
