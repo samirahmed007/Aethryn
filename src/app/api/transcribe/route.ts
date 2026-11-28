@@ -5,7 +5,7 @@ import { authHeaders, providerUrl } from "@/lib/router";
 import { addLog } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
+export const maxDuration = 60;
 
 // Server-side speech-to-text (Whisper) with true language auto-detection.
 export const POST = wrap(async (req) => {

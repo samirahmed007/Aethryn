@@ -7,7 +7,7 @@ import { testMediaTarget } from "@/lib/media";
 import { addLog } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 600;
+export const maxDuration = 60;
 
 export const POST = wrap(async (req) => {
   const { ids, tests } = (await req.json()) as { ids: number[]; tests?: string[] };

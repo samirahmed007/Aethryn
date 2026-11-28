@@ -5,7 +5,7 @@ import { ensureSeed, recordRequest, addLog } from "@/lib/store";
 import { estimateCost } from "@/lib/pricing";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 3600;
+export const maxDuration = 60;
 
 // Anthropic Messages API – lets Claude Code / Claude Desktop / Cline etc. use any routed model.
 export async function POST(req: Request) {

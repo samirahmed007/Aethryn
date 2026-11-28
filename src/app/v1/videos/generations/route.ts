@@ -3,7 +3,7 @@ import { createMediaJobs, awaitJob } from "@/lib/media";
 import { ensureSeed } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 3600;
+export const maxDuration = 60;
 
 export async function POST(req: Request) {
   await ensureSeed();

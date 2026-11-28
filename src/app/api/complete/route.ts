@@ -3,7 +3,7 @@ import { completeText } from "@/lib/router";
 import { getSettings } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
-export const maxDuration = 300;
+export const maxDuration = 60;
 
 export const POST = wrap(async (req) => {
   const { task, text, model, kind } = await req.json();
