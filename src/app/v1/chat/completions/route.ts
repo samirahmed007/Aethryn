@@ -72,15 +72,21 @@ export async function POST(req: Request) {
       } catch {
         /* not JSON – pass through verbatim */
       }
-      if (j && typeof j === "object" && !j.error) {
+      const enriched = j && typeof j === "object" && !j.error;
+      const promptTokens = j?.usage?.prompt_tokens ?? 0;
+      const completionTokens = j?.usage?.completion_tokens ?? 0;
+      const cost = estimateCost(lab.model, promptTokens, completionTokens);
+      if (enriched) {
         j.model = requested;
-        j.aethryn = { provider: lab.providerName, model: lab.model, cost: estimateCost(lab.model, j?.usage?.prompt_tokens ?? 0, j?.usage?.completion_tokens ?? 0) };
-        if (hash) await cacheSet(hash, j, lab.model, j?.usage?.prompt_tokens ?? 0, j?.usage?.completion_tokens ?? 0, { enabled: true, ttlSec: st.cacheTtlSec, freeOnly: false, maxEntries: 500 });
+        j.aethryn = { provider: lab.providerName, model: lab.model, cost };
+        if (hash) await cacheSet(hash, j, lab.model, promptTokens, completionTokens, { enabled: true, ttlSec: st.cacheTtlSec, freeOnly: false, maxEntries: 500 });
       }
-      const cost = estimateCost(lab.model, j?.usage?.prompt_tokens ?? 0, j?.usage?.completion_tokens ?? 0);
-      await recordRequest({ endpoint: "/v1/chat/completions", requestedModel: requested, provider: lab.providerName, model: lab.model, ok: true, latencyMs: Date.now() - t0, promptTokens: j?.usage?.prompt_tokens ?? 0, completionTokens: j?.usage?.completion_tokens ?? 0, keyName: a.keyName });
-      if (a.keyId !== undefined) await recordKeyUsage(a.keyId, j?.usage?.prompt_tokens ?? 0, j?.usage?.completion_tokens ?? 0);
-      return new Response(text, {
+      await recordRequest({ endpoint: "/v1/chat/completions", requestedModel: requested, provider: lab.providerName, model: lab.model, ok: true, latencyMs: Date.now() - t0, promptTokens, completionTokens, keyName: a.keyName });
+      if (a.keyId !== undefined) await recordKeyUsage(a.keyId, promptTokens, completionTokens);
+      // Serialise the enriched object when we could parse it, otherwise pass the upstream body
+      // through verbatim (some providers answer with a non-JSON payload).
+      const payload = enriched ? JSON.stringify(j) : text;
+      return new Response(payload, {
         headers: {
           "content-type": "application/json",
           "cache-control": "no-store, no-transform",
