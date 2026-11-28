@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpRight, Bot, Brain, Check, ChevronDown, Globe, Menu, Mic, MicOff, MessageSquarePlus, Paperclip, Pencil, Pin, Plus, Search as SearchIcon, SlidersHorizontal, Sparkles, Square, Trash2, X, Download, Languages, Code2, FileSearch, Rocket } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpRight, Bot, Brain, Check, Globe, Menu, Mic, MicOff, MessageSquarePlus, Paperclip, Pencil, Pin, Plus, Search as SearchIcon, SlidersHorizontal, Sparkles, Square, Trash2, X, Download, Languages, Code2, FileSearch, Rocket } from "lucide-react";
+import { SelectChevron } from "./icons";
 import { useApp } from "./AppData";
 import { ModelPicker } from "./ModelPicker";
 import { AttachmentChip, MessageView, mdToPlain, type Attachment, type Msg, type ToolCall } from "./PlaygroundParts";
@@ -516,7 +517,7 @@ export function Playground() {
               <div className="relative ml-auto flex items-center gap-1.5">
                 <div className="relative flex">
                   <button className={cx("btn btn-icon !rounded-full !rounded-r-none", listening && "!bg-danger/20 !text-danger")} onClick={listening ? stopVoice : startVoice} title={listening ? "Stop voice input" : "Voice input"}>{listening ? <MicOff size={17} className="blink" /> : <Mic size={17} />}</button>
-                  <button className="btn !rounded-full !rounded-l-none !px-1.5" onClick={() => setLangMenu(!langMenu)} title="Voice language"><Languages size={13} className="text-muted" /><ChevronDown size={11} className="text-faint" /></button>
+                  <button className="btn !rounded-full !rounded-l-none !px-1.5" onClick={() => setLangMenu(!langMenu)} title="Voice language"><Languages size={13} className="text-muted" /><SelectChevron open={langMenu} size={11} className="text-faint" /></button>
                   {langMenu && (<><div className="fixed inset-0 z-40" onClick={() => setLangMenu(false)} />
                     <div className="menu anim-pop absolute bottom-full right-0 z-50 mb-2 max-h-72 w-60 overflow-y-auto p-1.5" style={{ background: "var(--solid)" }}>
                       <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-bold uppercase tracking-wider text-faint">Voice language</div>

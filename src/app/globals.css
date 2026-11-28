@@ -134,11 +134,36 @@ body {
   .chk:indeterminate { background: var(--accent); }
   .chk:indeterminate::after { content: ""; width: 9px; height: 2px; background: #fff; }
   .panel-toggle {
-    width: 26px; height: 26px; border-radius: 99px; display: grid; place-items: center; color: var(--muted);
-    background: color-mix(in srgb, var(--solid) 92%, transparent); backdrop-filter: blur(10px);
-    box-shadow: 0 0 0 1px var(--line2), 0 4px 14px -4px rgba(0,0,0,.5); transition: all .2s; cursor: pointer;
+    position: relative; width: 28px; height: 28px; border-radius: 99px; display: grid; place-items: center;
+    color: var(--muted); isolation: isolate;
+    background: color-mix(in srgb, var(--solid) 88%, transparent); backdrop-filter: blur(14px) saturate(140%);
+    box-shadow:
+      0 0 0 1px var(--line2),
+      inset 0 1px 0 color-mix(in srgb, #fff 10%, transparent),
+      0 6px 18px -6px rgba(0,0,0,.65);
+    transition: color .2s, background .2s, box-shadow .2s, transform .2s cubic-bezier(.34,1.56,.64,1);
+    cursor: pointer; -webkit-tap-highlight-color: transparent;
   }
-  .panel-toggle:hover { color: #fff; background: linear-gradient(135deg, #10b981, #059669); box-shadow: 0 0 0 1px rgba(16,185,129,.6), 0 0 18px -2px rgba(16,185,129,.7); }
+  /* Hairline accent arc that grows out of the handle when it is hovered. */
+  .panel-toggle::before {
+    content: ""; position: absolute; inset: -1px; border-radius: 99px; padding: 1px; z-index: -1;
+    background: conic-gradient(from 140deg, #10b981, #38bdf8, #a78bfa, #10b981);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor; mask-composite: exclude;
+    opacity: 0; transition: opacity .25s;
+  }
+  .panel-toggle:hover, .panel-toggle:focus-visible {
+    color: #fff; outline: none; transform: scale(1.06);
+    background: linear-gradient(135deg, #10b981, #059669);
+    box-shadow:
+      0 0 0 1px rgba(16,185,129,.55),
+      inset 0 1px 0 rgba(255,255,255,.22),
+      0 0 20px -2px rgba(16,185,129,.6),
+      0 8px 22px -8px rgba(0,0,0,.7);
+  }
+  .panel-toggle:hover::before, .panel-toggle:focus-visible::before { opacity: 1; }
+  .panel-toggle:active { transform: scale(.97); }
+  .panel-toggle svg { transition: transform .22s cubic-bezier(.4,0,.2,1); }
   .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .skeleton { background: linear-gradient(90deg, var(--panel2), var(--panel3), var(--panel2)); background-size: 200% 100%; animation: shimmer 1.4s infinite; border-radius: 8px; }
   .gradient-text { background: linear-gradient(135deg, #34d399, #38bdf8 60%, #a78bfa); -webkit-background-clip: text; background-clip: text; color: transparent; }

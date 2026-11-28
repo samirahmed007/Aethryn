@@ -1,6 +1,7 @@
 "use client";
 import { useMemo, useState } from "react";
-import { Workflow, Plus, ArrowUp, ArrowDown, X, Pencil, Trash2, GripVertical, Sparkles, Zap, ChevronRight } from "lucide-react";
+import { Workflow, Plus, ArrowUp, ArrowDown, X, Pencil, Trash2, GripVertical, Sparkles, Zap } from "lucide-react";
+import { Chevron } from "./icons";
 import { useApp } from "./AppData";
 import { Checkbox, CopyBtn, Empty, Modal, PageHeader, SearchBox, Toggle, cx, useToast } from "./ui";
 import { api } from "@/lib/client";
@@ -139,7 +140,7 @@ export function CombosView() {
               <div className="mt-3 flex flex-wrap items-center gap-1.5">
                 {c.members.map((m, i) => (
                   <span key={i} className="flex items-center gap-1.5">
-                    {i > 0 && <ChevronRight size={13} className="text-faint" />}
+                    {i > 0 && <Chevron dir="right" size={13} strokeWidth={2.4} className="text-faint" />}
                     <span className={cx("badge !px-2.5 !py-1 !text-[11.5px]", m.enabled === false && "line-through opacity-50")}>{i + 1}. {m.modelId}</span>
                   </span>
                 ))}

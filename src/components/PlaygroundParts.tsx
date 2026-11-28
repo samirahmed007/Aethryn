@@ -1,6 +1,7 @@
 "use client";
 import { memo, useEffect, useState } from "react";
-import { Archive, Bot, Brain, Check, ChevronDown, ChevronRight, Copy, Download, FileText, Globe, ImageIcon, ListChecks, Pencil, RefreshCw, RotateCcw, Search, SquareTerminal, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, Wand2, X, CornerDownRight, Play, TriangleAlert, Sparkles, FilePen, FileDown } from "lucide-react";
+import { Archive, Bot, Brain, Check, Copy, Download, FileText, Globe, ImageIcon, ListChecks, Pencil, RefreshCw, RotateCcw, Search, SquareTerminal, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, Wand2, X, CornerDownRight, Play, TriangleAlert, Sparkles, FilePen, FileDown } from "lucide-react";
+import { Disclosure, SelectChevron } from "./icons";
 import { Markdown, extractCodeBlocks, zipBlocks } from "./Markdown";
 import { Spinner, cx } from "./ui";
 import { copyText, downloadBlob, fmtBytes } from "@/lib/client";
@@ -66,7 +67,7 @@ function Think({ m }: { m: Msg }) {
       <button className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left text-[12.5px] font-medium text-muted" onClick={() => setOpen(!open)}>
         <Brain size={14} className={cx("text-violet-300", live && "blink")} />
         {live ? "Thinking…" : m.thinkMs ? `Thought for ${Math.max(1, Math.round(m.thinkMs / 1000))}s` : "Thought process"}
-        <ChevronDown size={14} className={cx("ml-auto transition", open && "rotate-180")} />
+        <Disclosure open={open} size={14} className="ml-auto text-faint" />
       </button>
       {open && <div className="max-h-96 overflow-y-auto whitespace-pre-wrap px-4 pb-3 text-[12.5px] leading-relaxed text-muted">{m.think}</div>}
     </div>
@@ -84,7 +85,7 @@ function ToolCard({ t }: { t: ToolCall }) {
         <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-faint">{argSummary(t)}</span>
         {t.status === "ok" && <Check size={14} className="flex-none text-accent2" />}
         {t.status === "error" && <TriangleAlert size={14} className="flex-none text-danger" />}
-        <ChevronRight size={13} className={cx("flex-none text-faint transition", open && "rotate-90")} />
+        <Disclosure open={open} size={13} className="flex-none text-faint" />
       </button>
       {open && (
         <div className="space-y-2 px-3 pb-3">
@@ -162,7 +163,7 @@ function Activity({ m }: { m: Msg }) {
       )}
       {real.length > 0 && (
         <div>
-          <button className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-muted" onClick={() => setOpen(!open)}><Bot size={13} className="text-accent2" /> Agent activity · {real.length} action{real.length > 1 ? "s" : ""}<ChevronDown size={13} className={cx("transition", !open && "-rotate-90")} /></button>
+          <button className="mb-1.5 flex items-center gap-1.5 text-[12px] font-semibold text-muted" onClick={() => setOpen(!open)}><Bot size={13} className="text-accent2" /> Agent activity · {real.length} action{real.length > 1 ? "s" : ""}<Disclosure open={open} size={13} className="ml-0.5 text-faint" /></button>
           {open && <div className="space-y-1.5">{real.map((t) => <ToolCard key={t.id} t={t} />)}</div>}
         </div>
       )}
@@ -179,7 +180,7 @@ function VerificationCard({ v }: { v: { output: string; ok: boolean } }) {
           {v.ok ? <Check size={13} /> : <TriangleAlert size={13} />}
         </span>
         <span className="font-semibold">{v.ok ? "Independent verification passed" : "Verification found problems"}</span>
-        <ChevronRight size={13} className={cx("ml-auto flex-none text-faint transition", open && "rotate-90")} />
+        <Disclosure open={open} size={13} className="ml-auto flex-none text-faint" />
       </button>
       {open && <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words border-t border-line px-3.5 py-3 font-mono text-[11.5px] text-muted">{v.output}</pre>}
     </div>
@@ -289,7 +290,7 @@ function MessageViewBase({ m, last, speaking, onEdit, onDelete, onResend, onRege
         <div className="mt-2 flex flex-wrap items-center gap-0.5">
           {versions > 1 && <div className="mr-1 flex items-center gap-0.5 text-[11.5px] text-muted"><button disabled={vIdx === 0} className="px-1 disabled:opacity-30" onClick={() => setAlt(vIdx - 1)}>‹</button>{vIdx + 1}/{versions}<button disabled={vIdx === versions - 1} className="px-1 disabled:opacity-30" onClick={() => setAlt(vIdx + 1 === versions - 1 ? null : vIdx + 1)}>›</button></div>}
           <div className="relative">
-            <Btn title="Copy" onClick={() => setMenu(!menu)}>{copied === "c" ? <Check size={14} className="text-accent2" /> : <Copy size={14} />}<ChevronDown size={10} /></Btn>
+            <Btn title="Copy" onClick={() => setMenu(!menu)}>{copied === "c" ? <Check size={14} className="text-accent2" /> : <Copy size={14} />}<SelectChevron open={menu} size={11} /></Btn>
             {menu && (<><div className="fixed inset-0 z-40" onClick={() => setMenu(false)} /><div className="menu anim-pop absolute bottom-full left-0 z-50 mb-1 w-48 overflow-hidden p-1">
               <button className="row-hover flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12.5px]" onClick={() => { copyText(shown); flash("c"); setMenu(false); }}><Copy size={13} /> Copy as Markdown</button>
               <button className="row-hover flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12.5px]" onClick={() => { copyText(mdToPlain(shown)); flash("c"); setMenu(false); }}><FileText size={13} /> Copy as plain text</button>

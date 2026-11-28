@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Check, Sparkles, Workflow, Star, Eye, Wrench, Brain, X } from "lucide-react";
+import { Check, Sparkles, Workflow, Star, Eye, Wrench, Brain, X } from "lucide-react";
+import { Disclosure, SelectChevron } from "./icons";
 import { useApp } from "./AppData";
 import { SearchBox, cx } from "./ui";
 import { CATEGORY_LABEL } from "@/lib/catalog";
@@ -73,7 +74,7 @@ export function ModelPicker({ value, onChange, type = "chat", includeAuto = true
       <button type="button" onClick={() => setOpen(!open)} className="btn max-w-full gap-2 !px-3">
         {value === "auto" || !value ? <Sparkles size={14} className="text-accent2" /> : combos.some((c) => c.name === value) ? <Workflow size={14} className="text-accent2" /> : <span className="dot bg-accent" />}
         <span className="truncate">{value ? label(value) : placeholder ?? "Select model"}</span>
-        <ChevronDown size={14} className={cx("flex-none text-faint transition", open && "rotate-180")} />
+        <SelectChevron open={open} size={14} className="flex-none text-faint" />
       </button>
       {open && (
         <>
@@ -96,7 +97,7 @@ export function ModelPicker({ value, onChange, type = "chat", includeAuto = true
                 return (
                   <div key={p.id} className="mb-0.5">
                     <button onClick={() => toggle(p.id)} className="flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left hover:bg-panel2">
-                      {isOpen ? <ChevronDown size={14} className="text-faint" /> : <ChevronRight size={14} className="text-faint" />}
+                      <Disclosure open={isOpen} size={14} className="text-faint" />
                       <span className="text-[12.5px] font-semibold">{p.name}</span>
                       <span className="badge">{ms.length}</span>
                       {p.category === "free-nokey" && <span className="badge badge-green">Free</span>}

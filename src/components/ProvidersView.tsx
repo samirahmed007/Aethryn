@@ -1,6 +1,7 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
-import { Plus, Server, Eye, EyeOff, RefreshCw, PlugZap, Trash2, ExternalLink, Save, ChevronLeft, Power, PowerOff, KeyRound, Zap, ChevronDown, Info } from "lucide-react";
+import { Plus, Server, Eye, EyeOff, RefreshCw, PlugZap, Trash2, ExternalLink, Save, Power, PowerOff, KeyRound, Zap, Info } from "lucide-react";
+import { Chevron, Disclosure } from "./icons";
 import { useApp } from "./AppData";
 import { Checkbox, Empty, PageHeader, PanelToggle, SearchBox, Spinner, Toggle, cx, useToast } from "./ui";
 import { ModelTable } from "./ModelTable";
@@ -115,7 +116,7 @@ export function ProvidersView() {
       <div className="relative hidden w-0 md:block"><PanelToggle side="left" open={listOpen} onClick={() => setListOpen(!listOpen)} label="provider list" className="absolute -left-[13px] top-5 z-20" /></div>
       <div className={cx("min-w-0 flex-1 overflow-y-auto", !mobileDetail && listOpen && "hidden md:block")}>
         <div className="mx-auto max-w-4xl p-4 md:p-7">
-          <button className="btn btn-ghost btn-sm mb-3 md:hidden" onClick={() => setMobileDetail(false)}><ChevronLeft size={14} /> Providers</button>
+          <button className="btn btn-ghost btn-sm mb-3 md:hidden" onClick={() => setMobileDetail(false)}><Chevron dir="left" size={14} strokeWidth={2.8} /> Providers</button>
           {creating ? (
             <Editor key="new" initial={BLANK as P} isNew onSaved={(id) => { setCreating(false); setActive(id); reload(); }} onCancel={() => setCreating(false)} />
           ) : current ? (
@@ -245,7 +246,7 @@ function Editor({ initial, isNew, onSaved, onDeleted, onCancel }: { initial: P; 
       <section className="card p-5">
         <button className="flex w-full items-center justify-between text-left" onClick={() => setAdv(!adv)}>
           <h3 className="text-[14px] font-semibold">Advanced configuration</h3>
-          <ChevronDown size={16} className={cx("text-faint transition", adv && "rotate-180")} />
+          <Disclosure open={adv} size={16} className="text-faint" />
         </button>
         {adv && (
           <div className="mt-4 grid gap-4 md:grid-cols-2">

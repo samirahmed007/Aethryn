@@ -1,7 +1,8 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Copy, Search, X, Info, AlertTriangle, CheckCircle2 } from "lucide-react";
+import { Check, Copy, Search, X, Info, AlertTriangle, CheckCircle2 } from "lucide-react";
 import { copyText } from "@/lib/client";
+import { Chevron, panelChevronDir } from "./icons";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
 
@@ -52,12 +53,17 @@ export function CopyBtn({ text, label, className, small = true }: { text: string
   );
 }
 
-/** Premium collapse/expand handle for any toggleable panel. */
+/**
+ * Premium collapse/expand handle for any toggleable panel.
+ *
+ * The glyph is the product's own disclosure chevron rather than a stock arrow, and it
+ * always points the way the panel will move when the handle is pressed.
+ */
 export function PanelToggle({ side, open, onClick, label, className }: { side: "left" | "right" | "top" | "bottom"; open: boolean; onClick: () => void; label?: string; className?: string }) {
-  const Icon = side === "left" ? (open ? ChevronLeft : ChevronRight) : side === "right" ? (open ? ChevronRight : ChevronLeft) : side === "bottom" ? (open ? ChevronDown : ChevronUp) : open ? ChevronUp : ChevronDown;
+  const dir = panelChevronDir(side, open);
   return (
-    <button type="button" className={cx("panel-toggle", className)} onClick={onClick} title={`${open ? "Collapse" : "Expand"}${label ? " " + label : ""}`} aria-label={`${open ? "Collapse" : "Expand"} ${label ?? "panel"}`}>
-      <Icon size={15} strokeWidth={2.4} />
+    <button type="button" className={cx("panel-toggle", className)} onClick={onClick} title={`${open ? "Collapse" : "Expand"}${label ? " " + label : ""}`} aria-label={`${open ? "Collapse" : "Expand"} ${label ?? "panel"}`} aria-expanded={open}>
+      <Chevron dir={dir} size={16} strokeWidth={3.2} />
     </button>
   );
 }

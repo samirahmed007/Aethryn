@@ -2,7 +2,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { LayoutDashboard, MessageSquare, Clapperboard, Server, Boxes, Workflow, KeyRound, FolderCode, Settings as Cog, Menu, X, Terminal, Trash2, Copy, Sun, Moon, AlertCircle, AlertTriangle, CheckCircle2, Info, ChevronRight, Brain, Gauge } from "lucide-react";
+import { LayoutDashboard, MessageSquare, Clapperboard, Server, Boxes, Workflow, KeyRound, FolderCode, Settings as Cog, Menu, X, Terminal, Trash2, Copy, Sun, Moon, AlertCircle, AlertTriangle, CheckCircle2, Info, Brain, Gauge } from "lucide-react";
+import { Disclosure } from "./icons";
 import { AppDataProvider, useApp } from "./AppData";
 import { Logo } from "./Logo";
 import { InstallButton, PWAProvider } from "./pwa";
@@ -189,7 +190,7 @@ function LogPanel() {
                   <span className="flex-none text-faint">{new Date(e.ts).toLocaleTimeString()}</span>
                   <span className={cx("badge flex-none", L.badge)}>{e.source}</span>
                   <span className={cx("min-w-0 flex-1 whitespace-pre-wrap break-words", e.level === "error" && "text-red-300")}>{e.message}</span>
-                  {e.detail && <ChevronRight size={14} className={cx("mt-0.5 flex-none text-faint transition", ex && "rotate-90")} />}
+                  {e.detail && <Disclosure open={ex} size={14} className="mt-0.5 flex-none text-faint" />}
                 </div>
                 {ex && e.detail && <pre className="mt-1.5 ml-6 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded-lg bg-panel p-2.5 text-[11.5px] text-muted">{JSON.stringify(e.detail, null, 2)}</pre>}
               </div>

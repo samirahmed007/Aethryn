@@ -3,7 +3,8 @@ import { memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
-import { Check, Copy, Download, Eye, Code2, WrapText, ChevronsUpDown, FileText, Maximize2 } from "lucide-react";
+import { Check, Copy, Download, Eye, Code2, WrapText, FileText, Maximize2 } from "lucide-react";
+import { Chevrons } from "./icons";
 import "highlight.js/styles/github-dark.css";
 import { copyText, downloadBlob } from "@/lib/client";
 import { cx } from "./ui";
@@ -93,7 +94,7 @@ function Preview({ lang, code }: { lang: string; code: string }) {
   return (
     <div>
       <iframe title="preview" sandbox="allow-scripts allow-forms allow-modals allow-popups" srcDoc={doc} className="w-full bg-white" style={{ height: h }} />
-      <div className="flex justify-end gap-2 p-1.5"><button className="btn btn-sm btn-ghost" onClick={() => setH(h + 240)}><ChevronsUpDown size={12} /> Taller</button>
+      <div className="flex justify-end gap-2 p-1.5"><button className="btn btn-sm btn-ghost" onClick={() => setH(h + 240)}><Chevrons dir="up" size={13} /> Taller</button>
         <button className="btn btn-sm btn-ghost" onClick={() => { const w = window.open("", "_blank"); if (w) { w.document.write(doc); w.document.close(); } }}><Maximize2 size={12} /> Open in tab</button></div>
     </div>
   );
@@ -136,7 +137,7 @@ function CodeBlock({ lang, raw, meta, children }: { lang: string; raw: string; m
       {view === "preview" && canPrev ? <Preview lang={lang} code={raw} /> : (
         <div className={cx("relative", long && !expanded && "max-h-[560px] overflow-hidden")}>
           <pre className={cx(wrap && "!whitespace-pre-wrap !break-words")}>{children}</pre>
-          {long && !expanded && <div className="absolute inset-x-0 bottom-0 flex h-24 items-end justify-center bg-gradient-to-t from-[#0b0f14] to-transparent pb-3"><button className="btn btn-sm" onClick={() => setExpanded(true)}><ChevronsUpDown size={13} /> Show all {lines} lines</button></div>}
+          {long && !expanded && <div className="absolute inset-x-0 bottom-0 flex h-24 items-end justify-center bg-gradient-to-t from-[#0b0f14] to-transparent pb-3"><button className="btn btn-sm" onClick={() => setExpanded(true)}><Chevrons dir="down" size={13} /> Show all {lines} lines</button></div>}
         </div>
       )}
     </div>

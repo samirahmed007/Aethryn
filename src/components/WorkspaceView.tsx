@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { FolderCode, File as FileIcon, Folder, FolderOpen, Plus, FolderPlus, Upload, Download, Trash2, RefreshCw, Save, Play, Square, Pencil, TerminalSquare, Wand2, ChevronRight, X } from "lucide-react";
+import { FolderCode, File as FileIcon, Folder, FolderOpen, Plus, FolderPlus, Upload, Download, Trash2, RefreshCw, Save, Play, Square, Pencil, TerminalSquare, Wand2, X } from "lucide-react";
+import { Chevron } from "./icons";
 import { Checkbox, CopyBtn, Empty, Modal, PageHeader, PanelToggle, Spinner, Tabs, Toggle, cx, useToast } from "./ui";
 import { api, fmtBytes, useLocalStorage } from "@/lib/client";
 import type { SkillRow } from "@/lib/types";
@@ -161,7 +162,7 @@ function Skills() {
             <div className="flex items-center gap-2"><Wand2 size={15} className="text-accent2" /><span className="flex-1 truncate font-mono text-[13px] font-semibold">{s.name}</span>{s.builtin ? <span className="badge">built-in</span> : <span className="badge badge-violet">custom</span>}<Toggle small on={s.enabled} onChange={async (v) => { await api("/api/skills", { method: "PATCH", json: { id: s.id, builtin: s.builtin, enabled: v } }); load(); }} /></div>
             <p className="line-clamp-2 text-[12.5px] text-muted">{s.description}</p>
             <div className="mt-auto flex gap-1.5">
-              <button className="btn btn-sm" onClick={() => setView(s)}>View <ChevronRight size={12} /></button>
+              <button className="btn btn-sm" onClick={() => setView(s)}>View <Chevron dir="right" size={13} strokeWidth={2.4} /></button>
               {!s.builtin && <button className="btn btn-sm" onClick={() => setEdit(s)}><Pencil size={12} /> Edit</button>}
               {!s.builtin && <button className="btn btn-sm btn-danger" onClick={async () => { if (confirm("Delete skill?")) { await api(`/api/skills?id=${s.id}`, { method: "DELETE" }); load(); } }}><Trash2 size={12} /></button>}
             </div>

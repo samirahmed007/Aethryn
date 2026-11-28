@@ -1,6 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Clapperboard, Film, ImageIcon, Wand2, Sparkles, Upload, X, Download, Heart, Trash2, Play, Copy, RefreshCw, Shuffle, Search, ChevronDown, Layers, Scissors, FastForward, Check, Pause, AlertTriangle, Plus, Link2 } from "lucide-react";
+import { Clapperboard, Film, ImageIcon, Wand2, Sparkles, Upload, X, Download, Heart, Trash2, Play, Copy, RefreshCw, Shuffle, Search, Layers, Scissors, FastForward, Check, Pause, AlertTriangle, Plus, Link2 } from "lucide-react";
+import { Disclosure } from "./icons";
 import { useApp } from "./AppData";
 import { ModelPicker } from "./ModelPicker";
 import { Modal, PanelToggle, SearchBox, Spinner, Tabs, Toggle, cx, useToast } from "./ui";
@@ -262,7 +263,7 @@ export function Studio() {
           <div><div className="mb-1.5 flex justify-between"><label className="label !mb-0">Images</label><span className="text-[12px] font-semibold text-accent2">{count}</span></div><div className="flex gap-1.5">{[1, 2, 3, 4].map((n) => <button key={n} onClick={() => setCount(n)} className={cx("h-9 flex-1 rounded-lg text-[13px] font-semibold ring-1", count === n ? "bg-accent/15 text-accent2 ring-accent/40" : "bg-panel text-muted ring-line")}>{n}</button>)}</div></div>
         )}
 
-        <button className="flex w-full items-center justify-between text-[12px] font-semibold text-muted" onClick={() => setAdv(!adv)}>Advanced<ChevronDown size={14} className={cx("transition", adv && "rotate-180")} /></button>
+        <button className="flex w-full items-center justify-between text-[12px] font-semibold text-muted" onClick={() => setAdv(!adv)}>Advanced<Disclosure open={adv} size={14} className="text-faint" /></button>
         {adv && (
           <div className="grid grid-cols-2 gap-3">
             <div><label className="label">Seed</label><div className="flex gap-1.5"><input className="input" inputMode="numeric" value={seed} onChange={(e) => setSeed(e.target.value.replace(/\D/g, ""))} placeholder="random" /><button className="btn btn-icon" onClick={() => setSeed(String(Math.floor(Math.random() * 1e9)))}><Shuffle size={14} /></button></div></div>
