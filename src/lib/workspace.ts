@@ -1,0 +1,214 @@
+import fs from "node:fs";
+import path from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import JSZip from "jszip";
+
+export const WS_ROOT = path.resolve(process.env.AETHRYN_WORKSPACE || path.join(/* turbopackIgnore: true */ process.cwd(), "workspace"));
+
+export function ensureRoot() {
+  fs.mkdirSync(WS_ROOT, { recursive: true });
+  return WS_ROOT;
+}
+
+export function safe(rel: string): string {
+  ensureRoot();
+  const abs = path.resolve(WS_ROOT, (rel ?? "").replace(/^[/\\]+/, ""));
+  if (abs !== WS_ROOT && !abs.startsWith(WS_ROOT + path.sep)) throw new Error(`Path '${rel}' escapes the workspace.`);
+  return abs;
+}
+export const relOf = (abs: string) => path.relative(WS_ROOT, abs).split(path.sep).join("/");
+
+export type TreeNode = { name: string; path: string; type: "dir" | "file"; size?: number; mtime?: number; children?: TreeNode[] };
+const SKIP = new Set(["node_modules", ".git", "__pycache__", ".venv", ".next", "venv", ".cache"]);
+
+export function tree(rel = "", depth = 4, includeSkipped = false): TreeNode[] {
+  const abs = safe(rel);
+  if (!fs.existsSync(abs)) return [];
+  const out: TreeNode[] = [];
+  for (const e of fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name))) {
+    const p = path.join(abs, e.name);
+    const r = relOf(p);
+    if (e.isDirectory()) {
+      const skip = !includeSkipped && SKIP.has(e.name);
+      out.push({ name: e.name, path: r, type: "dir", children: depth > 1 && !skip ? tree(r, depth - 1, includeSkipped) : [] });
+    } else {
+      const st = fs.statSync(p);
+      out.push({ name: e.name, path: r, type: "file", size: st.size, mtime: st.mtimeMs });
+    }
+  }
+  return out;
+}
+
+export function isBinary(buf: Buffer) {
+  const n = Math.min(buf.length, 4000);
+  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
+  return false;
+}
+
+export function readText(rel: string, maxBytes = 5_000_000) {
+  const abs = safe(rel);
+  const st = fs.statSync(abs);
+  if (st.isDirectory()) throw new Error(`'${rel}' is a directory.`);
+  const buf = fs.readFileSync(abs);
+  if (isBinary(buf)) return { binary: true as const, size: st.size, text: "" };
+  return { binary: false as const, size: st.size, text: buf.subarray(0, maxBytes).toString("utf8"), truncated: buf.length > maxBytes };
+}
+
+export function writeFile(rel: string, content: string | Buffer, append = false) {
+  const abs = safe(rel);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  if (append) fs.appendFileSync(abs, content);
+  else fs.writeFileSync(abs, content);
+  return fs.statSync(abs).size;
+}
+export function removePath(rel: string) {
+  const abs = safe(rel);
+  if (abs === WS_ROOT) throw new Error("Cannot delete the workspace root.");
+  fs.rmSync(abs, { recursive: true, force: true });
+}
+export function movePath(from: string, to: string) {
+  const a = safe(from);
+  const b = safe(to);
+  fs.mkdirSync(path.dirname(b), { recursive: true });
+  fs.renameSync(a, b);
+}
+export function mkdir(rel: string) {
+  fs.mkdirSync(safe(rel), { recursive: true });
+}
+
+/* ---------------- archives ---------------- */
+
+function addToZip(zip: JSZip, abs: string, base: string) {
+  const st = fs.statSync(abs);
+  if (st.isDirectory()) {
+    for (const e of fs.readdirSync(abs)) {
+      if (e === "node_modules" || e === ".git" || e === "__pycache__") continue;
+      addToZip(zip, path.join(abs, e), base ? base + "/" + e : e);
+    }
+  } else zip.file(base, fs.readFileSync(abs));
+}
+export async function zipBuffer(paths: string[]) {
+  const zip = new JSZip();
+  for (const p of paths) {
+    const abs = safe(p);
+    if (!fs.existsSync(abs)) throw new Error(`'${p}' does not exist.`);
+    if (abs === WS_ROOT) addToZip(zip, abs, "");
+    else addToZip(zip, abs, path.basename(abs));
+  }
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+}
+export async function createArchive(paths: string[], output: string) {
+  const buf = await zipBuffer(paths);
+  writeFile(output, buf);
+  return buf.length;
+}
+export async function extractArchive(rel: string, dest: string) {
+  const zip = await JSZip.loadAsync(fs.readFileSync(safe(rel)));
+  let n = 0;
+  for (const [name, entry] of Object.entries(zip.files)) {
+    if (entry.dir) continue;
+    const target = path.join(dest, name);
+    writeFile(target, await entry.async("nodebuffer"));
+    n++;
+  }
+  return n;
+}
+
+/* ---------------- processes ---------------- */
+
+const ENV = () => ({
+  ...process.env,
+  CI: "1",
+  PIP_BREAK_SYSTEM_PACKAGES: "1",
+  PIP_DISABLE_PIP_VERSION_CHECK: "1",
+  npm_config_yes: "true",
+  FORCE_COLOR: "0",
+  PYTHONUNBUFFERED: "1",
+});
+const SHELL = process.platform === "win32" ? true : "/bin/bash";
+
+export type ExecResult = { code: number | null; output: string; timedOut: boolean; ms: number };
+
+export function runCommand(command: string, opts: { cwd?: string; timeoutSec?: number; onData?: (s: string) => void; signal?: AbortSignal }): Promise<ExecResult> {
+  const cwd = safe(opts.cwd ?? "");
+  fs.mkdirSync(cwd, { recursive: true });
+  const start = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn(command, { cwd, shell: SHELL, env: ENV(), detached: process.platform !== "win32" });
+    let out = "";
+    let timedOut = false;
+    const push = (b: Buffer) => {
+      const s = b.toString("utf8");
+      out += s;
+      if (out.length > 4_000_000) out = out.slice(-3_000_000);
+      opts.onData?.(s);
+    };
+    child.stdout?.on("data", push);
+    child.stderr?.on("data", push);
+    const kill = () => {
+      try {
+        if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch { /* */ }
+    };
+    const timer = opts.timeoutSec ? setTimeout(() => { timedOut = true; kill(); }, opts.timeoutSec * 1000) : null;
+    opts.signal?.addEventListener("abort", kill, { once: true });
+    child.on("error", (e) => {
+      out += `\n[spawn error] ${e.message}`;
+    });
+    child.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      resolve({ code, output: out, timedOut, ms: Date.now() - start });
+    });
+  });
+}
+
+type Bg = { id: string; command: string; child: ChildProcess; log: string; startedAt: number; exited: number | null | undefined };
+const g = globalThis as unknown as { __aethBg?: Map<string, Bg> };
+const bg = (g.__aethBg ??= new Map<string, Bg>());
+
+export function startBackground(command: string, cwd = "") {
+  const abs = safe(cwd);
+  fs.mkdirSync(abs, { recursive: true });
+  const id = "p" + Math.random().toString(36).slice(2, 7);
+  const child = spawn(command, { cwd: abs, shell: SHELL, env: ENV(), detached: process.platform !== "win32" });
+  const rec: Bg = { id, command, child, log: "", startedAt: Date.now(), exited: undefined };
+  const push = (b: Buffer) => {
+    rec.log += b.toString("utf8");
+    if (rec.log.length > 500_000) rec.log = rec.log.slice(-300_000);
+  };
+  child.stdout?.on("data", push);
+  child.stderr?.on("data", push);
+  child.on("close", (c) => (rec.exited = c));
+  bg.set(id, rec);
+  return id;
+}
+export function bgLog(id: string, tail = 6000) {
+  const r = bg.get(id);
+  if (!r) throw new Error(`No background process '${id}'.`);
+  return { running: r.exited === undefined, exitCode: r.exited, log: r.log.slice(-tail) };
+}
+export function bgStop(id: string) {
+  const r = bg.get(id);
+  if (!r) throw new Error(`No background process '${id}'.`);
+  try {
+    if (process.platform !== "win32" && r.child.pid) process.kill(-r.child.pid, "SIGTERM");
+    else r.child.kill();
+  } catch { /* */ }
+  return true;
+}
+export function bgList() {
+  return [...bg.values()].map((r) => ({ id: r.id, command: r.command, running: r.exited === undefined, startedAt: r.startedAt }));
+}
+
+export function mimeFor(name: string) {
+  const ext = path.extname(name).toLowerCase();
+  const m: Record<string, string> = {
+    ".html": "text/html", ".htm": "text/html", ".css": "text/css", ".js": "text/javascript", ".json": "application/json", ".md": "text/markdown", ".txt": "text/plain",
+    ".svg": "image/svg+xml", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp", ".pdf": "application/pdf",
+    ".zip": "application/zip", ".mp4": "video/mp4", ".webm": "video/webm", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".csv": "text/csv", ".xml": "application/xml",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  };
+  return m[ext] ?? "application/octet-stream";
+}

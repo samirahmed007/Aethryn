@@ -1,0 +1,54 @@
+{
+  "name": "aethryn",
+  "version": "1.1.0",
+  "private": true,
+  "description": "Aethryn — a premium multi-provider AI router, gateway and agentic workspace.",
+  "author": "Samir Uddin Ahmed",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.1",
+    "dotenv": "17.3.1",
+    "drizzle-orm": "0.45.2",
+    "highlight.js": "^11.12.0",
+    "jszip": "^3.10.2",
+    "lucide-react": "^1.82.0",
+    "mermaid": "^12.4.0",
+    "next": "^16.4.6",
+    "pg": "8.20.0",
+    "react": "19.2.6",
+    "react-dom": "19.2.6",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.1",
+    "sharp": "^0.35.5",
+    "systray2": "^2.1.4"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "4.1.17",
+    "@types/node": "22.19.15",
+    "@types/pg": "8.18.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "drizzle-kit": "0.31.11",
+    "eslint": "9.39.4",
+    "eslint-config-next": "^16.4.6",
+    "postcss": "8.5.23",
+    "tailwindcss": "4.1.17",
+    "typescript": "5.9.3"
+  },
+  "overrides": {
+    "@esbuild-kit/core-utils": {
+      "esbuild": "^0.25.0"
+    },
+    "esbuild": "^0.25.0"
+  }
+}

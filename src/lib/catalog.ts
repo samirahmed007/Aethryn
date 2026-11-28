@@ -1,0 +1,612 @@
+// Built-in provider catalog. All providers are fully editable after seeding.
+import type { ModelCaps } from "@/db/schema";
+
+export type SeedModel = { id: string; type?: string; caps?: ModelCaps; ctx?: number; free?: boolean; name?: string };
+export type SeedProvider = {
+  id: string;
+  name: string;
+  category: "free-nokey" | "free-key" | "paid" | "local" | "media";
+  description: string;
+  website?: string;
+  keyUrl?: string;
+  baseUrl: string;
+  requiresKey: boolean;
+  apiKey?: string;
+  chatPath?: string;
+  modelsPath?: string;
+  imagePath?: string;
+  videoPath?: string;
+  imageAdapter?: string;
+  videoAdapter?: string;
+  authType?: string;
+  authHeader?: string;
+  authPrefix?: string;
+  headers?: Record<string, string>;
+  priority: number;
+  notes?: string;
+  models: SeedModel[];
+};
+
+const T = { tools: true, streaming: true };
+const V = { tools: true, streaming: true, vision: true };
+const R = { tools: true, streaming: true, reasoning: true };
+
+export const CATALOG: SeedProvider[] = [
+  {
+    id: "pollinations",
+    name: "Pollinations",
+    category: "free-nokey",
+    description: "Completely free, no API key. Text, image and (experimental) video generation.",
+    website: "https://pollinations.ai",
+    baseUrl: "https://text.pollinations.ai/openai",
+    requiresKey: false,
+    authType: "none",
+    chatPath: "",
+    modelsPath: "https://text.pollinations.ai/models",
+    imagePath: "https://image.pollinations.ai/prompt/",
+    videoPath: "https://image.pollinations.ai/prompt/",
+    imageAdapter: "pollinations",
+    videoAdapter: "pollinations",
+    priority: 1,
+    notes: "Anonymous tier – rate limited. Fetch models to refresh the live list.",
+    models: [
+      { id: "openai", caps: V, free: true },
+      { id: "openai-fast", caps: V, free: true },
+      { id: "mistral", caps: T, free: true },
+      { id: "flux", type: "image", caps: { image: true }, free: true },
+      { id: "turbo", type: "image", caps: { image: true }, free: true },
+      { id: "kontext", type: "image", caps: { image: true }, free: true },
+      { id: "gptimage", type: "image", caps: { image: true }, free: true },
+      { id: "seedance", type: "video", caps: { video: true }, free: true },
+      { id: "veo", type: "video", caps: { video: true }, free: true },
+    ],
+  },
+  {
+    id: "llm7",
+    name: "LLM7.io",
+    category: "free-nokey",
+    description: "Free anonymous OpenAI-compatible gateway (token 'unused'). Optional token for higher limits.",
+    website: "https://llm7.io",
+    keyUrl: "https://token.llm7.io",
+    baseUrl: "https://api.llm7.io/v1",
+    requiresKey: false,
+    apiKey: "unused",
+    priority: 2,
+    models: [
+      { id: "default", caps: T, free: true },
+      { id: "deepseek-r1-0528", caps: R, free: true },
+      { id: "codestral-latest", caps: T, free: true },
+    ],
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    category: "free-key",
+    description: "Hundreds of models behind one key, including many ':free' models.",
+    website: "https://openrouter.ai",
+    keyUrl: "https://openrouter.ai/keys",
+    baseUrl: "https://openrouter.ai/api/v1",
+    requiresKey: true,
+    headers: { "HTTP-Referer": "https://aethryn.local", "X-Title": "Aethryn" },
+    priority: 10,
+    models: [
+      { id: "openrouter/auto", caps: T },
+      { id: "deepseek/deepseek-r1:free", caps: R, free: true },
+      { id: "meta-llama/llama-3.3-70b-instruct:free", caps: T, free: true },
+      { id: "qwen/qwen3-coder:free", caps: T, free: true },
+      { id: "google/gemini-2.0-flash-exp:free", caps: V, free: true },
+      { id: "openai/gpt-oss-20b:free", caps: R, free: true },
+    ],
+  },
+  {
+    id: "groq",
+    name: "Groq",
+    category: "free-key",
+    description: "Ultra-fast inference with a generous free tier. Includes Whisper transcription.",
+    website: "https://groq.com",
+    keyUrl: "https://console.groq.com/keys",
+    baseUrl: "https://api.groq.com/openai/v1",
+    requiresKey: true,
+    priority: 11,
+    models: [
+      { id: "llama-3.3-70b-versatile", caps: T, free: true },
+      { id: "llama-3.1-8b-instant", caps: T, free: true },
+      { id: "openai/gpt-oss-120b", caps: R, free: true },
+      { id: "meta-llama/llama-4-scout-17b-16e-instruct", caps: V, free: true },
+      { id: "whisper-large-v3-turbo", type: "audio", caps: { audio: true }, free: true },
+    ],
+  },
+  {
+    id: "cerebras",
+    name: "Cerebras",
+    category: "free-key",
+    description: "Wafer-scale inference, free tier with high throughput.",
+    website: "https://cerebras.ai",
+    keyUrl: "https://cloud.cerebras.ai",
+    baseUrl: "https://api.cerebras.ai/v1",
+    requiresKey: true,
+    priority: 12,
+    models: [
+      { id: "llama-3.3-70b", caps: T, free: true },
+      { id: "gpt-oss-120b", caps: R, free: true },
+      { id: "qwen-3-32b", caps: R, free: true },
+    ],
+  },
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    category: "free-key",
+    description: "Gemini via the OpenAI-compatible endpoint. Free tier available in AI Studio.",
+    website: "https://ai.google.dev",
+    keyUrl: "https://aistudio.google.com/apikey",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+    requiresKey: true,
+    imageAdapter: "openai",
+    priority: 13,
+    models: [
+      { id: "gemini-2.5-flash", caps: { ...V, reasoning: true }, ctx: 1048576, free: true },
+      { id: "gemini-2.5-pro", caps: { ...V, reasoning: true }, ctx: 1048576 },
+      { id: "gemini-2.0-flash", caps: V, ctx: 1048576, free: true },
+      { id: "imagen-3.0-generate-002", type: "image", caps: { image: true } },
+    ],
+  },
+  {
+    id: "mistral",
+    name: "Mistral AI",
+    category: "free-key",
+    description: "Mistral La Plateforme – free experiment tier.",
+    website: "https://mistral.ai",
+    keyUrl: "https://console.mistral.ai/api-keys",
+    baseUrl: "https://api.mistral.ai/v1",
+    requiresKey: true,
+    priority: 14,
+    models: [
+      { id: "mistral-large-latest", caps: T },
+      { id: "mistral-small-latest", caps: V, free: true },
+      { id: "codestral-latest", caps: T, free: true },
+      { id: "pixtral-large-latest", caps: V },
+    ],
+  },
+  {
+    id: "nvidia",
+    name: "NVIDIA NIM",
+    category: "free-key",
+    description: "build.nvidia.com hosted models with free credits.",
+    website: "https://build.nvidia.com",
+    keyUrl: "https://build.nvidia.com/settings/api-keys",
+    baseUrl: "https://integrate.api.nvidia.com/v1",
+    requiresKey: true,
+    priority: 15,
+    models: [
+      { id: "meta/llama-3.3-70b-instruct", caps: T, free: true },
+      { id: "deepseek-ai/deepseek-r1", caps: R, free: true },
+      { id: "nvidia/llama-3.1-nemotron-ultra-253b-v1", caps: R, free: true },
+      { id: "qwen/qwen3-coder-480b-a35b-instruct", caps: T, free: true },
+    ],
+  },
+  {
+    id: "github",
+    name: "GitHub Models",
+    category: "free-key",
+    description: "Free prototyping access with a GitHub personal access token (models:read).",
+    website: "https://github.com/marketplace/models",
+    keyUrl: "https://github.com/settings/tokens",
+    baseUrl: "https://models.github.ai/inference",
+    requiresKey: true,
+    modelsPath: "https://models.github.ai/catalog/models",
+    priority: 16,
+    models: [
+      { id: "openai/gpt-4.1", caps: V, free: true },
+      { id: "openai/gpt-4o-mini", caps: V, free: true },
+      { id: "meta/Llama-3.3-70B-Instruct", caps: T, free: true },
+      { id: "deepseek/DeepSeek-R1", caps: R, free: true },
+    ],
+  },
+  {
+    id: "huggingface",
+    name: "Hugging Face",
+    category: "free-key",
+    description: "Inference Providers router with monthly free credits.",
+    website: "https://huggingface.co",
+    keyUrl: "https://huggingface.co/settings/tokens",
+    baseUrl: "https://router.huggingface.co/v1",
+    requiresKey: true,
+    priority: 17,
+    models: [
+      { id: "meta-llama/Llama-3.3-70B-Instruct", caps: T },
+      { id: "Qwen/Qwen3-235B-A22B-Instruct-2507", caps: T },
+      { id: "deepseek-ai/DeepSeek-R1", caps: R },
+    ],
+  },
+  {
+    id: "sambanova",
+    name: "SambaNova",
+    category: "free-key",
+    description: "Fast inference for open models with a free tier.",
+    website: "https://sambanova.ai",
+    keyUrl: "https://cloud.sambanova.ai/apis",
+    baseUrl: "https://api.sambanova.ai/v1",
+    requiresKey: true,
+    priority: 18,
+    models: [
+      { id: "DeepSeek-R1", caps: R, free: true },
+      { id: "Meta-Llama-3.3-70B-Instruct", caps: T, free: true },
+      { id: "Qwen3-32B", caps: R, free: true },
+    ],
+  },
+  {
+    id: "cloudflare",
+    name: "Cloudflare Workers AI",
+    category: "free-key",
+    description: "Replace {ACCOUNT_ID} in the base URL with your Cloudflare account id.",
+    website: "https://developers.cloudflare.com/workers-ai",
+    keyUrl: "https://dash.cloudflare.com/profile/api-tokens",
+    baseUrl: "https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/ai/v1",
+    requiresKey: true,
+    priority: 19,
+    models: [
+      { id: "@cf/meta/llama-3.3-70b-instruct-fp8-fast", caps: T, free: true },
+      { id: "@cf/qwen/qwen2.5-coder-32b-instruct", caps: T, free: true },
+      { id: "@cf/black-forest-labs/flux-1-schnell", type: "image", caps: { image: true }, free: true },
+    ],
+  },
+  {
+    id: "together",
+    name: "Together AI",
+    category: "free-key",
+    description: "Open models and FLUX image generation (free FLUX.1 schnell).",
+    website: "https://together.ai",
+    keyUrl: "https://api.together.ai/settings/api-keys",
+    baseUrl: "https://api.together.xyz/v1",
+    requiresKey: true,
+    imageAdapter: "openai",
+    priority: 20,
+    models: [
+      { id: "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free", caps: T, free: true },
+      { id: "deepseek-ai/DeepSeek-R1-Distill-Llama-70B-free", caps: R, free: true },
+      { id: "black-forest-labs/FLUX.1-schnell-Free", type: "image", caps: { image: true }, free: true },
+      { id: "black-forest-labs/FLUX.1.1-pro", type: "image", caps: { image: true } },
+    ],
+  },
+  {
+    id: "zai",
+    name: "Z.AI (GLM)",
+    category: "free-key",
+    description: "Zhipu GLM models. GLM-4.7-Flash and GLM-4.5-Flash are free forever – no credits needed.",
+    website: "https://z.ai",
+    keyUrl: "https://z.ai/manage-apikey/apikey-list",
+    baseUrl: "https://api.z.ai/api/paas/v4",
+    requiresKey: true,
+    imageAdapter: "openai",
+    priority: 21,
+    notes: "GLM-4.7-Flash and GLM-4.5-Flash have a permanently free tier (input + output). Create a Standard API Key.",
+    models: [
+      { id: "glm-4.7-flash", name: "GLM-4.7-Flash", caps: R, ctx: 200000, free: true },
+      { id: "glm-4.5-flash", name: "GLM-4.5-Flash", caps: R, ctx: 128000, free: true },
+      { id: "glm-4.6v-flash", name: "GLM-4.6V-Flash", caps: V, ctx: 64000, free: true },
+      { id: "glm-4.7", name: "GLM-4.7", caps: R, ctx: 200000 },
+      { id: "glm-4.7-flashx", name: "GLM-4.7-FlashX", caps: R, ctx: 200000 },
+      { id: "glm-4.6", name: "GLM-4.6", caps: R, ctx: 200000 },
+      { id: "glm-4.5-air", name: "GLM-4.5-Air", caps: R, ctx: 128000 },
+      { id: "glm-4.5v", name: "GLM-4.5V", caps: V, ctx: 64000 },
+      { id: "glm-4.6v", name: "GLM-4.6V", caps: V, ctx: 64000 },
+      { id: "glm-4-32b-0414-128k", name: "GLM-4-32B-0414-128K", caps: T, ctx: 128000 },
+    ],
+  },
+  {
+    id: "zai-coding",
+    name: "Z.AI GLM Coding Plan",
+    category: "free-key",
+    description: "The GLM Coding Plan endpoint (OpenAI-compatible). Great for Claude Code / Codex style agentic coding with GLM.",
+    website: "https://z.ai/subscribe",
+    keyUrl: "https://z.ai/subscribe",
+    baseUrl: "https://api.z.ai/api/coding/paas/v4",
+    requiresKey: true,
+    priority: 22,
+    notes: "Requires an active GLM Coding Plan subscription (or trial). Model ids match the standard API.",
+    models: [
+      { id: "glm-4.7", name: "GLM-4.7", caps: R, ctx: 200000 },
+      { id: "glm-4.6", name: "GLM-4.6", caps: R, ctx: 200000 },
+      { id: "glm-4.5", name: "GLM-4.5", caps: R, ctx: 128000 },
+    ],
+  },
+  {
+    id: "siliconflow",
+    name: "SiliconFlow",
+    category: "free-key",
+    description: "Many free open models, plus image generation.",
+    website: "https://siliconflow.com",
+    keyUrl: "https://cloud.siliconflow.com/account/ak",
+    baseUrl: "https://api.siliconflow.com/v1",
+    requiresKey: true,
+    imageAdapter: "openai",
+    imagePath: "/images/generations",
+    priority: 22,
+    models: [
+      { id: "Qwen/Qwen3-8B", caps: R, free: true },
+      { id: "deepseek-ai/DeepSeek-V3", caps: T },
+      { id: "Kwai-Kolors/Kolors", type: "image", caps: { image: true }, free: true },
+    ],
+  },
+  {
+    id: "vercel",
+    name: "Vercel AI Gateway",
+    category: "free-key",
+    description: "Unified gateway to many providers; free monthly credits.",
+    website: "https://vercel.com/ai-gateway",
+    keyUrl: "https://vercel.com/dashboard/ai-gateway",
+    baseUrl: "https://ai-gateway.vercel.sh/v1",
+    requiresKey: true,
+    priority: 23,
+    models: [
+      { id: "openai/gpt-4o-mini", caps: V },
+      { id: "anthropic/claude-sonnet-4", caps: V },
+    ],
+  },
+  {
+    id: "chutes",
+    name: "Chutes",
+    category: "free-key",
+    description: "Decentralised inference for open models.",
+    website: "https://chutes.ai",
+    keyUrl: "https://chutes.ai/app/api",
+    baseUrl: "https://llm.chutes.ai/v1",
+    requiresKey: true,
+    priority: 24,
+    models: [{ id: "deepseek-ai/DeepSeek-V3-0324", caps: T }],
+  },
+  {
+    id: "cohere",
+    name: "Cohere",
+    category: "free-key",
+    description: "Command models via the compatibility API (trial key is free).",
+    website: "https://cohere.com",
+    keyUrl: "https://dashboard.cohere.com/api-keys",
+    baseUrl: "https://api.cohere.ai/compatibility/v1",
+    requiresKey: true,
+    priority: 25,
+    models: [
+      { id: "command-a-03-2025", caps: T },
+      { id: "command-r-plus", caps: T },
+    ],
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    category: "paid",
+    description: "GPT, o-series, gpt-image-1 and Sora video.",
+    website: "https://openai.com",
+    keyUrl: "https://platform.openai.com/api-keys",
+    baseUrl: "https://api.openai.com/v1",
+    requiresKey: true,
+    imageAdapter: "openai",
+    videoAdapter: "openai",
+    videoPath: "/videos",
+    priority: 40,
+    models: [
+      { id: "gpt-4.1", caps: V, ctx: 1047576 },
+      { id: "gpt-4o", caps: V, ctx: 128000 },
+      { id: "gpt-4o-mini", caps: V, ctx: 128000 },
+      { id: "o4-mini", caps: { ...V, reasoning: true }, ctx: 200000 },
+      { id: "gpt-5", caps: { ...V, reasoning: true }, ctx: 400000 },
+      { id: "gpt-image-1", type: "image", caps: { image: true } },
+      { id: "dall-e-3", type: "image", caps: { image: true } },
+      { id: "sora-2", type: "video", caps: { video: true } },
+      { id: "whisper-1", type: "audio", caps: { audio: true } },
+    ],
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic",
+    category: "paid",
+    description: "Claude via the OpenAI-compatible endpoint.",
+    website: "https://anthropic.com",
+    keyUrl: "https://console.anthropic.com/settings/keys",
+    baseUrl: "https://api.anthropic.com/v1",
+    requiresKey: true,
+    headers: { "anthropic-version": "2023-06-01" },
+    priority: 41,
+    models: [
+      { id: "claude-sonnet-4-5", caps: V, ctx: 200000 },
+      { id: "claude-opus-4-1", caps: V, ctx: 200000 },
+      { id: "claude-haiku-4-5", caps: V, ctx: 200000 },
+    ],
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    category: "paid",
+    description: "DeepSeek V3 / R1 – very low cost.",
+    website: "https://deepseek.com",
+    keyUrl: "https://platform.deepseek.com/api_keys",
+    baseUrl: "https://api.deepseek.com/v1",
+    requiresKey: true,
+    priority: 42,
+    models: [
+      { id: "deepseek-chat", caps: T, ctx: 128000 },
+      { id: "deepseek-reasoner", caps: R, ctx: 128000 },
+    ],
+  },
+  {
+    id: "xai",
+    name: "xAI",
+    category: "paid",
+    description: "Grok models and image generation.",
+    website: "https://x.ai",
+    keyUrl: "https://console.x.ai",
+    baseUrl: "https://api.x.ai/v1",
+    requiresKey: true,
+    imageAdapter: "openai",
+    priority: 43,
+    models: [
+      { id: "grok-4", caps: { ...V, reasoning: true } },
+      { id: "grok-3-mini", caps: R },
+      { id: "grok-2-image", type: "image", caps: { image: true } },
+    ],
+  },
+  {
+    id: "moonshot",
+    name: "Moonshot (Kimi)",
+    category: "paid",
+    description: "Kimi K2 long-context models.",
+    website: "https://moonshot.ai",
+    keyUrl: "https://platform.moonshot.ai/console/api-keys",
+    baseUrl: "https://api.moonshot.ai/v1",
+    requiresKey: true,
+    priority: 44,
+    models: [{ id: "kimi-k2-0905-preview", caps: T, ctx: 262144 }],
+  },
+  {
+    id: "dashscope",
+    name: "Alibaba Qwen (DashScope)",
+    category: "paid",
+    description: "Qwen family via compatible-mode (international).",
+    website: "https://dashscope.aliyun.com",
+    keyUrl: "https://bailian.console.alibabacloud.com",
+    baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    requiresKey: true,
+    priority: 45,
+    models: [
+      { id: "qwen-max", caps: T },
+      { id: "qwen-plus", caps: T },
+      { id: "qwen3-coder-plus", caps: T },
+    ],
+  },
+  {
+    id: "perplexity",
+    name: "Perplexity",
+    category: "paid",
+    description: "Search-grounded Sonar models.",
+    website: "https://perplexity.ai",
+    keyUrl: "https://www.perplexity.ai/settings/api",
+    baseUrl: "https://api.perplexity.ai",
+    requiresKey: true,
+    modelsPath: "",
+    priority: 46,
+    models: [
+      { id: "sonar", caps: { streaming: true } },
+      { id: "sonar-pro", caps: { streaming: true } },
+      { id: "sonar-reasoning", caps: { streaming: true, reasoning: true } },
+    ],
+  },
+  {
+    id: "fireworks",
+    name: "Fireworks AI",
+    category: "paid",
+    description: "Fast open-model serving.",
+    website: "https://fireworks.ai",
+    keyUrl: "https://fireworks.ai/account/api-keys",
+    baseUrl: "https://api.fireworks.ai/inference/v1",
+    requiresKey: true,
+    priority: 47,
+    models: [{ id: "accounts/fireworks/models/llama-v3p3-70b-instruct", caps: T }],
+  },
+  {
+    id: "fal",
+    name: "fal.ai",
+    category: "media",
+    description: "Media platform: FLUX, Kling, Veo, Hailuo, Wan and more (image + video).",
+    website: "https://fal.ai",
+    keyUrl: "https://fal.ai/dashboard/keys",
+    baseUrl: "https://queue.fal.run",
+    requiresKey: true,
+    authType: "header",
+    authHeader: "Authorization",
+    authPrefix: "Key ",
+    modelsPath: "",
+    imageAdapter: "fal",
+    videoAdapter: "fal",
+    priority: 60,
+    models: [
+      { id: "fal-ai/flux/schnell", type: "image", caps: { image: true } },
+      { id: "fal-ai/flux-pro/v1.1", type: "image", caps: { image: true } },
+      { id: "fal-ai/flux-pro/kontext", type: "image", caps: { image: true } },
+      { id: "fal-ai/veo3", type: "video", caps: { video: true } },
+      { id: "fal-ai/kling-video/v2.1/master/text-to-video", type: "video", caps: { video: true } },
+      { id: "fal-ai/kling-video/v2.1/standard/image-to-video", type: "video", caps: { video: true } },
+      { id: "fal-ai/minimax/hailuo-02/standard/text-to-video", type: "video", caps: { video: true } },
+      { id: "fal-ai/wan/v2.2-a14b/text-to-video", type: "video", caps: { video: true } },
+      { id: "fal-ai/wan/v2.2-a14b/image-to-video", type: "video", caps: { video: true } },
+    ],
+  },
+  {
+    id: "replicate",
+    name: "Replicate",
+    category: "media",
+    description: "Run community image and video models via predictions API.",
+    website: "https://replicate.com",
+    keyUrl: "https://replicate.com/account/api-tokens",
+    baseUrl: "https://api.replicate.com/v1",
+    requiresKey: true,
+    modelsPath: "",
+    imageAdapter: "replicate",
+    videoAdapter: "replicate",
+    priority: 61,
+    models: [
+      { id: "black-forest-labs/flux-schnell", type: "image", caps: { image: true } },
+      { id: "black-forest-labs/flux-1.1-pro", type: "image", caps: { image: true } },
+      { id: "google/veo-3", type: "video", caps: { video: true } },
+      { id: "kwaivgi/kling-v2.1", type: "video", caps: { video: true } },
+      { id: "minimax/video-01", type: "video", caps: { video: true } },
+    ],
+  },
+  {
+    id: "ollama",
+    name: "Ollama (local)",
+    category: "local",
+    description: "Local models served by Ollama. No key required.",
+    website: "https://ollama.com",
+    baseUrl: "http://localhost:11434/v1",
+    requiresKey: false,
+    authType: "none",
+    priority: 70,
+    models: [{ id: "llama3.2", caps: T }],
+  },
+  {
+    id: "lmstudio",
+    name: "LM Studio (local)",
+    category: "local",
+    description: "Local server from LM Studio. No key required.",
+    website: "https://lmstudio.ai",
+    baseUrl: "http://localhost:1234/v1",
+    requiresKey: false,
+    authType: "none",
+    priority: 71,
+    models: [],
+  },
+];
+
+export const CATEGORY_LABEL: Record<string, string> = {
+  "free-nokey": "Free · No key",
+  "free-key": "Free tier · Key required",
+  paid: "Paid · Key required",
+  media: "Media platforms",
+  local: "Local",
+  custom: "Custom",
+};
+
+export function inferType(id: string, raw?: Record<string, unknown>): string {
+  const s = id.toLowerCase();
+  const out = raw?.output_modalities as string[] | undefined;
+  const mt = String(raw?.model_type ?? raw?.type ?? "").toLowerCase();
+  if (mt === "embedding" || /embed|rerank/.test(s)) return "embedding";
+  if (mt === "image" || (out && out.includes("image") && !out.includes("text"))) return "image";
+  if (mt === "video" || (out && out.includes("video"))) return "video";
+  if (/whisper|tts|transcribe|speech|audio-preview|orpheus|playai/.test(s)) return "audio";
+  if (/dall-e|gpt-image|imagen|flux|stable-diffusion|sdxl|sd3|cogview|kolors|recraft|ideogram|midjourney|image-gen|-image$/.test(s)) return "image";
+  if (/sora|veo|kling|hailuo|wan[-_/]?\d|cogvideo|seedance|runway|luma|ltx-video|video-0|text-to-video|image-to-video/.test(s)) return "video";
+  if (/moderation|guard|safety|classifier/.test(s)) return "other";
+  return "chat";
+}
+
+export function inferCaps(id: string, raw?: Record<string, unknown>): ModelCaps {
+  const s = id.toLowerCase();
+  const caps: ModelCaps = { streaming: true };
+  const inp = raw?.input_modalities as string[] | undefined;
+  if (inp?.includes("image") || raw?.vision === true) caps.vision = true;
+  else if (/vision|-vl|vl-|gpt-4o|gpt-4\.1|gpt-5|claude|gemini|gemma-3|llava|pixtral|llama-4|omni|grok-4|glm-4\.\dv|4o|maverick|scout/.test(s)) caps.vision = true;
+  if (raw?.tools === true || raw?.supports_tools === true) caps.tools = true;
+  else if (/gpt|claude|gemini|llama-3\.[1-3]|llama-4|qwen|mistral|mixtral|deepseek|glm|kimi|grok|command|nemotron|gpt-oss|sonar/.test(s)) caps.tools = true;
+  if (raw?.reasoning === true || /reason|think|r1|o1|o3|o4|gpt-5|gpt-oss|qwq|magistral|deepseek-v3\.[12]|qwen3|glm-4\.[56]|grok-[34]/.test(s)) caps.reasoning = true;
+  return caps;
+}
