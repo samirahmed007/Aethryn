@@ -25,6 +25,15 @@ export type AgentContext = {
   searchConversation?: (query: string) => Promise<string> | string;
   /** Structured todo list shared between the agent and the UI. */
   todos?: { id: number; text: string; status: string; notes?: string }[];
+  /**
+   * The workspace root every file tool resolves against.
+   *
+   * When a chat session is active this is that session's own directory, so files written by
+   * the agent belong to the conversation and never leak into another one.
+   */
+  root?: string;
+  /** The chat session id – required for patch proposals. */
+  sessionId?: string;
 };
 
 export type ToolResult = { ok: boolean; output: string; files?: { path: string; name: string; size: number }[] };
@@ -44,6 +53,13 @@ function renderTree(nodes: ws.TreeNode[], indent = ""): string {
 /* ------------------------------------------------------------------ */
 
 export async function executeTool(name: string, a: Record<string, any>, ctx: AgentContext): Promise<ToolResult> {
+  // Run the tool inside the session workspace when one is active. The AsyncLocalStorage scope
+  // keeps every relative path inside the tool rooted at the session directory.
+  if (ctx.root) return ws.runInRoot(ctx.root, () => runTool(name, a, ctx));
+  return runTool(name, a, ctx);
+}
+
+async function runTool(name: string, a: Record<string, any>, ctx: AgentContext): Promise<ToolResult> {
   try {
     switch (name) {
       case "update_plan": {
@@ -87,6 +103,29 @@ export async function executeTool(name: string, a: Record<string, any>, ctx: Age
         const out = a.all ? r.text.split(find).join(String(a.replace)) : r.text.replace(find, () => String(a.replace));
         ws.writeFile(String(a.path), out);
         return { ok: true, output: `Edited ${a.path}.` };
+      }
+
+      case "patch_file": {
+        // A patch is always a *proposal*. The diff is shown to the user and only written once
+        // they approve it, so an agent can never silently rewrite a file the user is reading.
+        if (!ctx.sessionId) throw new Error("Patching requires an active chat session.");
+        const { proposePatch } = await import("../session-workspace");
+        const edits = Array.isArray(a.edits)
+          ? a.edits.map((e: any) => ({ find: String(e.find ?? ""), replace: String(e.replace ?? ""), all: !!e.all }))
+          : undefined;
+        const { patch } = proposePatch(ctx.sessionId, {
+          path: String(a.path ?? ""),
+          reason: a.reason ? String(a.reason) : "",
+          edits,
+          diff: typeof a.diff === "string" ? a.diff : undefined,
+          content: typeof a.content === "string" ? a.content : undefined,
+          kind: a.kind === "delete" ? "delete" : a.kind === "create" ? "create" : undefined,
+        });
+        ctx.emit({ t: "patch", patch: { id: patch.id, path: patch.path, kind: patch.kind, title: patch.title, reason: patch.reason, diff: patch.diff, added: patch.added, removed: patch.removed } });
+        return {
+          ok: true,
+          output: `Proposed a patch for ${patch.path} (+${patch.added}/-${patch.removed} lines). It is waiting for the user's approval – do not try to re-write the file with write_file, and do not claim it has been applied until the tool reports that it was.`,
+        };
       }
 
       case "delete_path":
@@ -272,7 +311,7 @@ export async function executeTool(name: string, a: Record<string, any>, ctx: Age
 /*  System prompt                                                       */
 /* ------------------------------------------------------------------ */
 
-export async function agentSystemPrompt(st: Settings): Promise<{ prompt: string; skills: Skill[] }> {
+export async function agentSystemPrompt(st: Settings, root?: string): Promise<{ prompt: string; skills: Skill[] }> {
   const skills = await enabledSkills(st.disabledSkills);
   const prompt = `You are Aethryn Agent, an autonomous, senior-level engineering and research agent with your own persistent workspace (a real directory with a shell). You complete tasks end-to-end like a top professional, without asking unnecessary questions.
 
@@ -281,10 +320,14 @@ export async function agentSystemPrompt(st: Settings): Promise<{ prompt: string;
 - Start multi-step tasks by calling update_plan with a concrete checklist; keep it current (one item in_progress).
 - Explore before changing: list_files, read_file, grep_files. Prefer small, verifiable steps.
 - Build real deliverables in the workspace: write complete files (no placeholders, no "rest of code here"). For very large files, write in several chunks with append=true.
+- Never truncate. If the user asked for 200 lines or 10 files, deliver 200 lines or 10 files. A partial answer is a failure.
 - Install what you need (npm install, pip install) with run_command. Run the code, run the tests, read errors, fix root causes, re-run until it works.
 - For long-running servers use background=true, then read_process_log and probe with curl; stop them when finished.
+- Improve an existing file with patch_file, not write_file. The user reviews and approves the diff. write_file is for creating something new.
+- When a web app is ready, publish it to a live preview and verify the URL actually serves the app.
 - Use web_search + fetch_url for anything time-sensitive or unknown; cite sources.
-- Delegate broad work to sub-agents with spawn_agent (research, explore, plan, review, verify) instead of doing everything inline — it is faster and keeps your context small.
+- Enabled MCP servers add extra tools (mcp__server__tool). Use them when they cover the question.
+- Delegate broad work to sub-agents with spawn_agent (research, explore, plan, review, verify) instead of doing everything inline – it is faster and keeps your context small.
 - Prove your work before answering: run the build and the tests, or call evaluate with the acceptance criterion. Never claim something works that you did not run.
 - Use load_skill when a skill matches the task (see list below) and follow its instructions.
 - Deliver outputs with deliver_file (single files) or create_archive (ZIP bundles of multiple files/projects) so the user can download them.
@@ -292,7 +335,7 @@ export async function agentSystemPrompt(st: Settings): Promise<{ prompt: string;
 - Finish with a concise final answer: what you built/found, where files are, how to run/verify, and any caveats. Use Markdown.
 
 # Environment
-Workspace root: ${ws.WS_ROOT}. All tool paths are relative to it. Shell: ${process.platform}. Node and Python are normally available.
+Workspace root: ${root ?? ws.WS_ROOT}. All tool paths are relative to it. Shell: ${process.platform}. Node and Python are normally available.
 
 # Available skills (call load_skill to read full instructions)
 ${skills.map((s) => `- ${s.name}: ${s.description}`).join("\n")}`;

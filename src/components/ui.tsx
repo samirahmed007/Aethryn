@@ -2,7 +2,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Copy, Search, X, Info, AlertTriangle, CheckCircle2 } from "lucide-react";
 import { copyText } from "@/lib/client";
-import { Chevron, panelChevronDir } from "./icons";
+import { Chevron, PanelIcon, panelChevronDir } from "./icons";
 
 export const cx = (...a: (string | false | null | undefined)[]) => a.filter(Boolean).join(" ");
 
@@ -56,14 +56,14 @@ export function CopyBtn({ text, label, className, small = true }: { text: string
 /**
  * Premium collapse/expand handle for any toggleable panel.
  *
- * The glyph is the product's own disclosure chevron rather than a stock arrow, and it
- * always points the way the panel will move when the handle is pressed.
+ * The glyph is the product's own panel icon: a rounded outline with a solid bar on the edge
+ * the panel folds towards. It shows the *result* of pressing the handle, just like the
+ * reference sidebar toggles in an editor, and stays unambiguous at 14 px.
  */
 export function PanelToggle({ side, open, onClick, label, className }: { side: "left" | "right" | "top" | "bottom"; open: boolean; onClick: () => void; label?: string; className?: string }) {
-  const dir = panelChevronDir(side, open);
   return (
     <button type="button" className={cx("panel-toggle", className)} onClick={onClick} title={`${open ? "Collapse" : "Expand"}${label ? " " + label : ""}`} aria-label={`${open ? "Collapse" : "Expand"} ${label ?? "panel"}`} aria-expanded={open}>
-      <Chevron dir={dir} size={16} strokeWidth={3.2} />
+      <PanelIcon side={side} open={open} size={17} />
     </button>
   );
 }

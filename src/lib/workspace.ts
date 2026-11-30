@@ -1,22 +1,43 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
 import JSZip from "jszip";
 
 export const WS_ROOT = path.resolve(process.env.AETHRYN_WORKSPACE || path.join(/* turbopackIgnore: true */ process.cwd(), "workspace"));
 
-export function ensureRoot() {
-  fs.mkdirSync(WS_ROOT, { recursive: true });
-  return WS_ROOT;
+/**
+ * The root every tool resolves against for the duration of the current async context.
+ *
+ * A chat session gets its own workspace directory so two chats never share files. The root is
+ * carried in an AsyncLocalStorage so the whole tool layer keeps the same call signatures –
+ * the agent simply runs inside `runInRoot()` and every relative path becomes session-scoped.
+ */
+const rootStore = new AsyncLocalStorage<string>();
+
+/** Run `fn` with every workspace operation rooted at `root`. */
+export function runInRoot<T>(root: string, fn: () => T): T {
+  return rootStore.run(root, fn);
+}
+
+/** The root in effect for the current async context. */
+export function currentRoot(): string {
+  return rootStore.getStore() ?? WS_ROOT;
+}
+
+export function ensureRoot(root = currentRoot()) {
+  fs.mkdirSync(root, { recursive: true });
+  return root;
 }
 
 export function safe(rel: string): string {
-  ensureRoot();
-  const abs = path.resolve(WS_ROOT, (rel ?? "").replace(/^[/\\]+/, ""));
-  if (abs !== WS_ROOT && !abs.startsWith(WS_ROOT + path.sep)) throw new Error(`Path '${rel}' escapes the workspace.`);
+  const root = currentRoot();
+  ensureRoot(root);
+  const abs = path.resolve(root, (rel ?? "").replace(/^[/\\]+/, ""));
+  if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error(`Path '${rel}' escapes the workspace.`);
   return abs;
 }
-export const relOf = (abs: string) => path.relative(WS_ROOT, abs).split(path.sep).join("/");
+export const relOf = (abs: string) => path.relative(currentRoot(), abs).split(path.sep).join("/");
 
 export type TreeNode = { name: string; path: string; type: "dir" | "file"; size?: number; mtime?: number; children?: TreeNode[] };
 const SKIP = new Set(["node_modules", ".git", "__pycache__", ".venv", ".next", "venv", ".cache"]);
@@ -63,7 +84,7 @@ export function writeFile(rel: string, content: string | Buffer, append = false)
 }
 export function removePath(rel: string) {
   const abs = safe(rel);
-  if (abs === WS_ROOT) throw new Error("Cannot delete the workspace root.");
+  if (abs === currentRoot()) throw new Error("Cannot delete the workspace root.");
   fs.rmSync(abs, { recursive: true, force: true });
 }
 export function movePath(from: string, to: string) {
@@ -89,10 +110,11 @@ function addToZip(zip: JSZip, abs: string, base: string) {
 }
 export async function zipBuffer(paths: string[]) {
   const zip = new JSZip();
+  const root = currentRoot();
   for (const p of paths) {
     const abs = safe(p);
     if (!fs.existsSync(abs)) throw new Error(`'${p}' does not exist.`);
-    if (abs === WS_ROOT) addToZip(zip, abs, "");
+    if (abs === root) addToZip(zip, abs, "");
     else addToZip(zip, abs, path.basename(abs));
   }
   return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });

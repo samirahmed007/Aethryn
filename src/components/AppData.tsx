@@ -70,6 +70,16 @@ export function AppDataProvider({ children }: { children: ReactNode }) {
     if (settings) document.documentElement.dataset.theme = settings.theme === "light" ? "light" : "dark";
   }, [settings]);
 
+  // The Media Studio can discover new provider models on its own. When that happens the
+  // catalogue is refetched so every picker in the app sees them straight away.
+  useEffect(() => {
+    const onModels = () => {
+      void reload();
+    };
+    window.addEventListener("aethryn:models", onModels);
+    return () => window.removeEventListener("aethryn:models", onModels);
+  }, [reload]);
+
   const saveSettings = useCallback(async (patch: Partial<AppSettings>) => {
     setSettings((s) => (s ? { ...s, ...patch } : s));
     const s = await api<AppSettings>("/api/settings", { method: "PATCH", json: patch });

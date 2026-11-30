@@ -12,7 +12,8 @@ import { subAgent, subAgentPrompt, SUBAGENTS } from "./agent/subagents";
 import { rankSkills, type Skill } from "./agent/skills";
 import { webSearch, fetchUrl } from "./search";
 import { estimateCost } from "./pricing";
-import { listMcpTools, callTool, type McpServerConfig } from "./mcp";
+import { looksTruncated } from "./output";
+import { listMcpTools, callTool, ensureConnected, type McpServerConfig } from "./mcp";
 
 export type Attachment = { name: string; type: string; size: number; kind: "image" | "text" | "archive" | "file"; dataUrl?: string; text?: string; workspacePath?: string };
 export type ClientMsg = { role: "user" | "assistant"; content: string; attachments?: Attachment[] };
@@ -21,6 +22,8 @@ export type ChatReq = {
   model: string;
   mode?: { thinking?: boolean; web?: boolean; agent?: boolean };
   options?: { temperature?: number; systemPrompt?: string; maxSteps?: number; language?: string };
+  /** The chat session id – every file the agent writes lives in this session's own workspace. */
+  sessionId?: string;
 };
 
 type OAMsg = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string };
@@ -95,7 +98,47 @@ async function compact(msgs: OAMsg[], budget: number, model: string, signal?: Ab
   return [...out, ...kept];
 }
 
-const CONTINUE = "Continue EXACTLY from where your previous message was cut off. Do not repeat anything already written and do not add any preamble – output the very next characters.";
+/**
+ * The resume instruction used when a turn was cut off.
+ *
+ * It repeats the tail of what was already written so the model knows precisely where to pick
+ * up. Without the tail, a model tends to restart the section from the top, which duplicates
+ * work and makes a long answer look like it was "reset" half way through.
+ */
+const resumePrompt = (partial: string) => {
+  const tail = partial.slice(-700).replace(/```/g, "'''");
+  return `Continue EXACTLY from where your previous message was cut off. It ended with:\n"""\n${tail}\n"""\nRules: do not repeat anything already written, do not restate prior content, do not add a preamble – output only the very next characters.`;
+};
+
+/**
+ * How many leading characters of a continuation turn are buffered so a model that restarts
+ * from the top can be de-duplicated before the user ever sees the repeat.
+ */
+const DEDUPE_WINDOW = 16384;
+
+/**
+ * Assumed context window for models whose real limit is not in the catalogue. Deliberately
+ * conservative: condensing slightly early is invisible, running out of context is not.
+ */
+const DEFAULT_CONTEXT_ASSUMPTION = 32768;
+
+/**
+ * Find the longest suffix of `prev` that is also a prefix of `buf`.
+ * Returns the part of `buf` that is genuinely new.
+ */
+function stripRepeatedPrefix(buf: string, prev: string): { text: string; overlap: number } {
+  // The whole continuation is a verbatim copy of what we already have – the model restarted
+  // the answer from the top, so none of it is new.
+  if (buf.length >= 12 && prev.endsWith(buf)) return { text: "", overlap: buf.length };
+  // A longer chunk that appears somewhere in the recent text is a repeat as well.
+  if (buf.length >= 40 && prev.includes(buf)) return { text: "", overlap: buf.length };
+  // Otherwise look for the longest partial overlap at the seam.
+  const max = Math.min(buf.length, prev.length, DEDUPE_WINDOW);
+  for (let n = max; n >= 12; n--) {
+    if (prev.slice(-n) === buf.slice(0, n)) return { text: buf.slice(n), overlap: n };
+  }
+  return { text: buf, overlap: 0 };
+}
 
 export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenerator<Ev> {
   const started = Date.now();
@@ -111,6 +154,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   const lastUser = [...req.messages].reverse().find((m) => m.role === "user");
   const hasImages = req.messages.some((m) => m.attachments?.some((a) => a.kind === "image" && a.dataUrl));
   const needs: Needs = { vision: hasImages, tools: agent };
+  // `needs.tools` is raised later if MCP servers contribute tools.
 
   let sysParts = [BASE_PROMPT, `Current date: ${new Date().toUTCString()}.`];
   if (st.systemPrompt) sysParts.push(st.systemPrompt);
@@ -122,12 +166,34 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
 
   let skills: Skill[] = [];
   let allowed = new Set<string>();
+
+  // The chat session owns a workspace directory of its own. Every file the agent writes and
+  // every command it runs happens inside it.
+  let sessionRoot: string | undefined;
+  if (req.sessionId) {
+    try {
+      const { sessionRoot: rootFor } = await import("./session-workspace");
+      sessionRoot = rootFor(req.sessionId);
+    } catch {
+      sessionRoot = undefined;
+    }
+  }
+
   if (agent) {
-    const a = await agentSystemPrompt(st);
+    const a = await agentSystemPrompt(st, sessionRoot);
     skills = a.skills;
     sysParts.push(a.prompt);
     allowed = allowedTools({ shellEnabled: st.shellEnabled, networkEnabled: st.networkEnabled });
     if (!st.subAgentsEnabled) allowed.delete("spawn_agent");
+    if (sessionRoot) {
+      sysParts.push(
+        `# Session workspace\nYou are working in a private workspace that belongs to this conversation only.\n${sessionRoot}\n` +
+          `- Save every file you create here with write_file (paths are relative to that folder).\n` +
+          `- To improve a file that already exists, use patch_file – it proposes a diff and the user approves it. Never silently rewrite an existing file with write_file.\n` +
+          `- Run installs, builds and tests with run_command (the working directory is already the session folder).\n` +
+          `- When the build is green, tell the user which files were produced and what command reproduces it.`,
+      );
+    }
     // Suggest the most relevant skills for this particular request so the model does not have to
     // guess which of the 17 skills applies.
     const ranked = rankSkills(skills, lastUser?.content ?? "", 4);
@@ -163,8 +229,20 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
 
   let textMode = false;
   // External MCP tools are appended to the built-in tool belt, namespaced so they can never
-  // collide with a built-in tool name.
-  const mcpTools = agent && allowed.has("spawn_agent") ? await listMcpTools((st.mcpServers ?? []) as McpServerConfig[]) : [];
+  // collide with a built-in tool name. They are available in the Playground as well as in
+  // Agent mode – a user only has to tick a server on and the tool becomes usable.
+  const mcpConfigs = ((st.mcpServers ?? []) as McpServerConfig[]).filter((c) => c.enabled);
+  if (mcpConfigs.length) {
+    try {
+      await ensureConnected(mcpConfigs);
+    } catch {
+      /* a broken MCP server must never break the chat */
+    }
+  }
+  const mcpTools = await listMcpTools(mcpConfigs);
+  if (mcpTools.length) {
+    yield { t: "notice", level: "info", message: `${mcpTools.length} MCP tool${mcpTools.length === 1 ? "" : "s"} available from ${new Set(mcpTools.map((m) => m.cfg.name)).size} server(s).`, transient: true };
+  }
   const mcpDefs = mcpTools.map((m) => ({
     type: "function" as const,
     function: {
@@ -173,7 +251,17 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       parameters: m.tool.inputSchema ?? { type: "object", properties: {} },
     },
   }));
-  const toolDefs = [...toolDefsFor(allowed), ...mcpDefs];
+  // In agent mode the full built-in belt is available; outside it only MCP tools are offered
+  // so the Playground can use them without switching the agent on.
+  const toolDefs = agent ? [...toolDefsFor(allowed), ...mcpDefs] : mcpDefs;
+  // MCP tools make the turn tool-capable even outside agent mode, so the router has to pick a
+  // model that can actually call them.
+  if (mcpTools.length) needs.tools = true;
+  if (mcpTools.length) {
+    sysParts.push(
+      `# Tools available to you\nThese MCP tools are live and you may call them directly:\n${mcpTools.map((m) => `- ${m.qualified}: ${m.tool.description || m.tool.name}`).join("\n")}\nUse them when they make the answer more accurate or complete, then answer the user normally.`,
+    );
+  }
   const buildSystem = () => ({
     role: "system",
     content: sysParts.join("\n\n") + (agent && textMode ? toolsAsText(toolDefs.map((d) => ({ name: d.function.name, description: d.function.description, parameters: d.function.parameters }))) : ""),
@@ -181,16 +269,22 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   const convo = toOA(req.messages);
   let msgs: OAMsg[] = [buildSystem(), ...convo];
 
-  const maxSteps = agent ? Math.max(1, req.options?.maxSteps ?? st.agentMaxSteps) : 1;
+  // Outside agent mode the loop is only allowed a handful of MCP round-trips, which is enough
+  // for a tool call followed by the final answer.
+  const maxSteps = agent ? Math.max(1, req.options?.maxSteps ?? st.agentMaxSteps) : Math.max(1, mcpTools.length ? 16 : 1);
   let steps = 0;
   let conts = 0;
   let compactions = 0;
   let empty = 0;
+  /** How many times the engine has asked for a final answer after the step budget ran out. */
+  let finalTurns = 0;
   let lastKey = "";
   let finishReason = "stop";
   let usageIn = 0;
   let usageOut = 0;
   let outChars = 0;
+  /** The full text produced across every continuation of this turn. */
+  let carried = "";
   let plan: { text: string; status: string }[] = [];
   let lastLabel: ReturnType<typeof targetLabel> | null = null;
   let ctxLimit = 0;
@@ -320,15 +414,18 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         finishReason = "aborted";
         break;
       }
-      // proactive compaction
-      if (ctxLimit && estimate(msgs) > ctxLimit * 0.85 && compactions < 4) {
+      // Proactive compaction. When the catalogue does not know the model's context window we
+      // still assume a conservative one, because "the request was rejected for being too long"
+      // is far worse than condensing a little too early.
+      const effectiveCtx = ctxLimit || DEFAULT_CONTEXT_ASSUMPTION;
+      if (estimate(msgs) > effectiveCtx * 0.85 && compactions < 6) {
         yield { t: "notice", level: "info", message: "Context is close to the model limit – condensing earlier content so the task can continue…" };
-        msgs = await compact(msgs, Math.floor(ctxLimit * 0.55), req.model, signal);
+        msgs = await compact(msgs, Math.floor(effectiveCtx * 0.55), req.model, signal);
         compactions++;
       }
       const body: Record<string, unknown> = { messages: msgs };
       if (req.options?.temperature != null) body.temperature = req.options.temperature;
-      if (agent && !textMode && toolDefs.length) {
+      if (!textMode && toolDefs.length) {
         body.tools = toolDefs;
         body.tool_choice = "auto";
       }
@@ -348,7 +445,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         yield* flush();
         const f = re.failures ?? [];
         if (re.status === 413 || (f.length && f.every((x) => x.kind === "context" || x.kind === "skipped") && f.some((x) => x.kind === "context"))) {
-          if (compactions < 4) {
+          if (compactions < 6) {
             yield { t: "notice", level: "warn", message: "The conversation exceeds the context window – condensing and retrying automatically…" };
             const budget = Math.max(2000, Math.floor(estimate(msgs) * 0.5));
             msgs = await compact(msgs, budget, req.model, signal);
@@ -356,7 +453,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
             continue;
           }
         }
-        if (agent && !textMode && f.some((x) => x.kind === "tools" || x.kind === "badrequest")) {
+        if (!textMode && f.some((x) => x.kind === "tools" || x.kind === "badrequest")) {
           textMode = true;
           msgs[0] = buildSystem();
           yield { t: "notice", level: "warn", message: "Selected model rejected native tool-calling – switching to the text tool protocol." };
@@ -382,9 +479,30 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       let reason = "";
       const calls = new Map<number, { id: string; name: string; args: string }>();
       let broke = false;
+      // A continuation turn is held back until it has been checked for repeats, so a model
+      // that restarts the answer from the top never makes the user read it twice. Only once
+      // the turn grows past the validation window is the rest streamed straight through.
+      let contTurn = conts > 0;
+      let buffer = "";
+      let released = false;
       try {
         for await (const ev of streamEvents(run.res)) {
           if (ev.type === "text") {
+            if (contTurn && !released) {
+              buffer += ev.d;
+              if (buffer.length < DEDUPE_WINDOW) continue;
+              const stripped = stripRepeatedPrefix(buffer, carried);
+              buffer = "";
+              released = true;
+              if (stripped.overlap >= 12) {
+                yield { t: "notice", level: "info", message: `Removed ${stripped.overlap} repeated characters the model re-sent while resuming.`, transient: true };
+              }
+              if (!stripped.text) continue;
+              acc += stripped.text;
+              outChars += stripped.text.length;
+              yield { t: "text", d: stripped.text };
+              continue;
+            }
             acc += ev.d;
             outChars += ev.d.length;
             yield { t: "text", d: ev.d };
@@ -411,10 +529,45 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         }
         broke = true;
         await addLog("warn", "playground", `Stream interrupted on ${lab.providerName} · ${lab.model}: ${(e as Error).message}`, { provider: lab.provider, model: lab.model });
-        yield { t: "notice", level: "warn", message: `Stream interrupted (${(e as Error).message}). Resuming automatically…` };
+        // The provider answered with HTTP 200 but then dropped mid-stream. Treat it as a
+        // real failure so the next attempt is routed to a different provider instead of
+        // hammering the same broken endpoint.
+        try {
+          const { recordFailure } = await import("./health");
+          void recordFailure(lab.provider, `Stream interrupted: ${(e as Error).message}`);
+        } catch {
+          /* health bookkeeping is best-effort */
+        }
+        yield { t: "notice", level: "warn", message: `Stream interrupted (${(e as Error).message}). Resuming from the next provider without losing the text so far…`, transient: true };
       }
       if (signal?.aborted) {
         finishReason = "aborted";
+        break;
+      }
+
+      // Release anything still held in the continuation buffer.
+      if (contTurn && !released && buffer) {
+        const stripped = stripRepeatedPrefix(buffer, carried);
+        buffer = "";
+        released = true;
+        if (stripped.overlap >= 12) {
+          yield { t: "notice", level: "info", message: `Removed ${stripped.overlap} repeated characters the model re-sent while resuming.`, transient: true };
+        }
+        if (stripped.text) {
+          acc += stripped.text;
+          outChars += stripped.text.length;
+          yield { t: "text", d: stripped.text };
+        }
+      }
+
+      // A continuation that re-sent a whole block we already have is a loop, not progress.
+      // Anything that is already in the answer is dropped so the user never sees it twice.
+      if (contTurn && acc.trim().length >= 40 && carried.includes(acc.trim())) {
+        yield { t: "notice", level: "warn", message: "The model repeated itself while resuming – the duplicate was discarded and the answer was left as it was.", transient: true };
+        acc = "";
+        outChars = Math.max(0, outChars - acc.length);
+        yield { t: "notice", level: "warn", message: "The model stopped producing new content. Press Continue to resume from here." };
+        finishReason = reason || "stop";
         break;
       }
 
@@ -425,9 +578,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       const nativeCalls = [...calls.entries()]
         .sort((a, b) => a[0] - b[0])
         .map(([, c], i) => ({ ...c, id: c.id || `call_${Date.now().toString(36)}_${i}` }))
-        .filter((c) => c.name && allowed.has(c.name));
+        .filter((c) => c.name && (allowed.has(c.name) || c.name.startsWith("mcp__")));
 
-      if (agent && (nativeCalls.length || textCalls.length)) {
+      if ((agent || mcpTools.length) && (nativeCalls.length || textCalls.length)) {
         steps++;
         const toolMsgs: OAMsg[] = [];
         const results: string[] = [];
@@ -441,6 +594,8 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           inspect,
           searchConversation,
           todos,
+          root: sessionRoot,
+          sessionId: req.sessionId,
         };
         const list = nativeCalls.length
           ? nativeCalls.map((c) => ({ id: c.id, name: c.name, raw: c.args }))
@@ -499,6 +654,14 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           msgs.push({ role: "assistant", content: acc }, { role: "user", content: results.join("\n\n") });
         }
         if (steps >= maxSteps) {
+          // Outside agent mode the user expects an answer, not a step-limit error. Give the
+          // model a couple of turns to deliver its final answer before giving up.
+          if (!agent && finalTurns < 2) {
+            finalTurns++;
+            yield { t: "notice", level: "info", message: "Wrapping up – asking the model for its final answer." };
+            msgs.push({ role: "user", content: "You have used the tool calls you need. Give the user your final answer now, using what you learned. Do not call another tool." });
+            continue;
+          }
           yield { t: "notice", level: "warn", message: `Reached the step limit (${maxSteps}). Send "continue" to keep going.` };
           finishReason = "step_limit";
           break;
@@ -506,15 +669,40 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         continue;
       }
 
-      if (reason === "length" || broke) {
+      // A turn is considered cut off when the provider says so, when the stream broke, or when
+      // the text plainly stops mid-structure (an unterminated code fence or unbalanced
+      // brackets). Free OpenAI-compatible tiers frequently close the stream without ever
+      // sending a `finish_reason`, so the heuristic is what actually saves those answers.
+      //
+      // The heuristic is evaluated against the **whole** answer, not just this turn: a fence
+      // opened in the first turn and closed in the second is complete, and treating it as
+      // truncated would restart the answer forever.
+      const whole = carried + acc;
+      const cutOff = reason === "length" || broke || (reason !== "tool_calls" && looksTruncated(whole));
+      if (cutOff) {
         if (conts >= st.maxContinuations) {
-          yield { t: "notice", level: "warn", message: "Reached the auto-continue limit. Press Continue to resume." };
-          finishReason = "length";
+          yield { t: "notice", level: "warn", message: "Reached the auto-continue limit. Press Continue to resume from here." };
+          finishReason = reason || "length";
+          break;
+        }
+        // A continuation that produces nothing new would loop forever.
+        const produced = acc.trim().length;
+        if (produced === 0) {
+          yield { t: "notice", level: "warn", message: "The model stopped without producing any output. Press Continue to try again." };
+          finishReason = reason || "stop";
           break;
         }
         conts++;
-        yield { t: "notice", level: "info", message: `Output limit reached – continuing automatically (${conts})…`, transient: true };
-        msgs.push({ role: "assistant", content: acc || "(…)" }, { role: "user", content: CONTINUE });
+        carried += acc;
+        yield {
+          t: "notice",
+          level: "info",
+          message: broke
+            ? `Connection dropped mid-answer – resuming exactly where it stopped (${conts})…`
+            : `Output limit reached – continuing automatically (${conts})…`,
+          transient: true,
+        };
+        msgs.push({ role: "assistant", content: acc || "(…)" }, { role: "user", content: resumePrompt(carried) });
         continue;
       }
 
@@ -550,6 +738,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       }
 
       finishReason = reason || "stop";
+      carried += acc;
       break;
     }
   } catch (e) {
@@ -573,6 +762,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
     cost,
     steps,
     continuations: conts,
+    characters: carried.length || outChars,
     plan,
   };
 }

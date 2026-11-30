@@ -1,10 +1,11 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpRight, Bot, Brain, Check, Globe, Menu, Mic, MicOff, MessageSquarePlus, Paperclip, Pencil, Pin, Plus, Search as SearchIcon, SlidersHorizontal, Sparkles, Square, Trash2, X, Download, Languages, Code2, FileSearch, Rocket } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpRight, Bot, Brain, Check, FolderOpen, GitCompare, Globe, Menu, Mic, MicOff, MessageSquarePlus, Paperclip, Pencil, Pin, Plus, Search as SearchIcon, SlidersHorizontal, Sparkles, Square, Trash2, X, Download, Languages, Code2, FileSearch, Rocket } from "lucide-react";
 import { SelectChevron } from "./icons";
 import { useApp } from "./AppData";
 import { ModelPicker } from "./ModelPicker";
 import { AttachmentChip, MessageView, mdToPlain, type Attachment, type Msg, type ToolCall } from "./PlaygroundParts";
+import { PatchApproval, SessionFilesPanel, type SessionPatch } from "./SessionFiles";
 import { PanelToggle, SearchBox, Spinner, Toggle, cx, useDragResize, useToast } from "./ui";
 import { api, clientLog, downloadBlob, useLocalStorage } from "@/lib/client";
 import { processFile } from "@/lib/attach";
@@ -61,6 +62,8 @@ export function Playground() {
   const [voiceLang, setVoiceLang] = useLocalStorage("aeth.pg.vlang", "auto");
   const [langMenu, setLangMenu] = useState(false);
   const [renaming, setRenaming] = useState("");
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [patchOpen, setPatchOpen] = useState<SessionPatch | null>(null);
 
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -164,7 +167,7 @@ export function Playground() {
     const payload = history.map((m) => ({ role: m.role, content: m.content, attachments: m.role === "user" ? m.attachments : undefined }));
     if (cont) payload.push({ role: "user", content: "Continue exactly from where you stopped. Do not repeat anything.", attachments: undefined });
     try {
-      const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, signal: ac.signal, body: JSON.stringify({ messages: payload, model: modelRef.current, mode: modes, options: { temperature: opts.temperature >= 0 ? opts.temperature : undefined, systemPrompt: opts.systemPrompt || undefined, language: opts.language } }) });
+      const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, signal: ac.signal, body: JSON.stringify({ messages: payload, model: modelRef.current, mode: modes, sessionId: id, options: { temperature: opts.temperature >= 0 ? opts.temperature : undefined, systemPrompt: opts.systemPrompt || undefined, language: opts.language } }) });
       if (!res.ok || !res.body) throw new Error(`Server returned HTTP ${res.status}`);
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -195,6 +198,12 @@ export function Playground() {
             case "verification": draft = { ...draft, verification: { output: ev.output ?? "", ok: !!ev.ok } }; break;
             case "todos": draft = { ...draft, todos: ev.items }; break;
             case "file": draft = { ...draft, files: [...(draft.files ?? []).filter((f) => f.path !== ev.path), { path: ev.path, name: ev.name, size: ev.size, description: ev.description }] }; break;
+            case "patch": {
+              const p = ev.patch as SessionPatch;
+              setPatchOpen(p);
+              draft = { ...draft, notices: [...(draft.notices ?? []), `Proposed a patch for ${p.path} – review and approve it to apply the change.`] };
+              break;
+            }
             case "notice": draft = { ...draft, notices: [...(draft.notices ?? []), ev.message] }; if (ev.level === "warn") clientLog("warn", "playground", ev.message); break;
             case "error": draft = { ...draft, error: { message: ev.message, reasons: ev.reasons ?? [] } }; clientLog("error", "playground", ev.message, { reasons: ev.reasons }); break;
             case "done": draft = { ...draft, stats: { ms: ev.ms, promptTokens: ev.promptTokens, completionTokens: ev.completionTokens, steps: ev.steps, continuations: ev.continuations }, finish: ev.finish, plan: ev.plan?.length ? ev.plan : draft.plan }; break;
@@ -438,6 +447,7 @@ export function Playground() {
           <div className="hidden min-w-0 flex-1 truncate px-2 text-[13px] text-muted lg:block">{title !== "New chat" ? title : ""}</div>
           <div className="ml-auto flex items-center gap-1.5">
             {messages.length > 0 && <button className="btn btn-ghost btn-icon btn-sm hidden sm:inline-flex" title="Export chat as Markdown" onClick={() => downloadBlob(`${title.replace(/[^\w\- ]+/g, "")}.md`, `# ${title}\n\n` + messages.map((m) => `## ${m.role === "user" ? "You" : m.model?.model ?? "Assistant"}\n\n${m.content}`).join("\n\n---\n\n"), "text/markdown")}><Download size={15} /></button>}
+            <button className="btn btn-ghost btn-icon btn-sm" title="Session workspace – files produced in this chat" onClick={() => setFilesOpen(true)}><FolderOpen size={15} /></button>
             <div className="relative">
               <button className={cx("btn btn-ghost btn-icon btn-sm", optOpen && "!bg-panel2")} title="Chat options" onClick={() => setOptOpen(!optOpen)}><SlidersHorizontal size={15} /></button>
               {optOpen && (<><div className="fixed inset-0 z-40" onClick={() => setOptOpen(false)} />
@@ -534,6 +544,22 @@ export function Playground() {
         </div>
         {drag && <div className="pointer-events-none absolute inset-3 z-30 grid place-items-center rounded-3xl bg-accent/10 text-[15px] font-semibold text-accent2 ring-2 ring-dashed ring-accent"><div className="flex items-center gap-2"><SearchIcon size={18} /> Drop files to attach</div></div>}
       </div>
+
+      <SessionFilesPanel sessionId={chatId} open={filesOpen} onClose={() => setFilesOpen(false)} onError={(m) => m && toast(m, "err")} />
+      <PatchApproval
+        patch={patchOpen}
+        onClose={() => setPatchOpen(null)}
+        onApply={async (id) => {
+          const r = await api<{ ok: boolean; message: string }>(`/api/sessions/${chatId}/files`, { json: { action: "apply", id } });
+          toast(r.ok ? "Patch applied" : r.message, r.ok ? "ok" : "err");
+          setPatchOpen(null);
+        }}
+        onReject={async (id) => {
+          await api(`/api/sessions/${chatId}/files`, { json: { action: "reject", id }, quiet: true });
+          toast("Patch discarded", "info");
+          setPatchOpen(null);
+        }}
+      />
     </div>
   );
 }

@@ -16,6 +16,94 @@ import type { SVGProps } from "react";
 
 export type PanelDir = "left" | "right" | "up" | "down";
 
+/* ------------------------------------------------------------------ */
+/*  Panel handle icons                                                 */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The panel handle glyph.
+ *
+ * A rounded rectangle stands for the panel; a solid bar marks the edge that will remain
+ * after the panel is folded away. The bar sits on the **left** when the panel is about to
+ * collapse towards the left and on the **right** when it is about to expand towards the
+ * right – the same affordance an editor uses for "toggle sidebar", but drawn here so the
+ * outline and the bar share one geometry at every size.
+ *
+ * The proportions follow the reference: the panel is a little wider than tall and the bar
+ * is inset from the outline with a clean gap.
+ */
+const FRAME = { x: 3.2, y: 6.4, w: 17.6, h: 11.2, rx: 2.4 };
+const BAR = { w: 3.2, h: 6.2, rx: 1.3 };
+
+/**
+ * Which edge the solid bar belongs on.
+ *
+ * A left-hand panel collapses towards the left and expands towards the right; a right-hand
+ * panel is the mirror image. Top and bottom panels use the vertical equivalent.
+ */
+export function panelBarSide(side: "left" | "right" | "top" | "bottom", open: boolean): "left" | "right" | "top" | "bottom" {
+  switch (side) {
+    case "left":
+      return open ? "left" : "right";
+    case "right":
+      return open ? "right" : "left";
+    case "top":
+      return open ? "top" : "bottom";
+    default:
+      return open ? "bottom" : "top";
+  }
+}
+
+export type PanelIconProps = SVGProps<SVGSVGElement> & {
+  /** Where the panel lives. */
+  side: "left" | "right" | "top" | "bottom";
+  /** Whether the panel is currently open. */
+  open: boolean;
+  size?: number;
+  /** Weight of the outline. */
+  strokeWidth?: number;
+};
+
+/**
+ * The collapse/expand handle for a panel.
+ *
+ * The icon shows the *result* of pressing the button: a solid bar on the edge the panel
+ * will fold towards.
+ */
+export function PanelIcon({ side, open, size = 16, strokeWidth = 1.85, ...rest }: PanelIconProps) {
+  const bar = panelBarSide(side, open);
+  const gap = 2.7;
+  const inset = 2.45;
+
+  const barRect =
+    bar === "left"
+      ? { x: FRAME.x + inset, y: FRAME.y + (FRAME.h - BAR.h) / 2, width: BAR.w, height: BAR.h, rx: BAR.rx }
+      : bar === "right"
+        ? { x: FRAME.x + FRAME.w - inset - BAR.w, y: FRAME.y + (FRAME.h - BAR.h) / 2, width: BAR.w, height: BAR.h, rx: BAR.rx }
+        : bar === "top"
+          ? { x: FRAME.x + (FRAME.w - BAR.w) / 2, y: FRAME.y + inset, width: BAR.w, height: BAR.h, rx: BAR.rx }
+          : { x: FRAME.x + (FRAME.w - BAR.w) / 2, y: FRAME.y + FRAME.h - inset - BAR.h, width: BAR.w, height: BAR.h, rx: BAR.rx };
+
+  void gap;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={strokeWidth}
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      {...rest}
+    >
+      <rect x={FRAME.x} y={FRAME.y} width={FRAME.w} height={FRAME.h} rx={FRAME.rx} />
+      <rect x={barRect.x} y={barRect.y} width={barRect.width} height={barRect.height} rx={barRect.rx} fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 /** Single chevron – one step in `dir`. */
 const SINGLE: Record<PanelDir, string> = {
   right: "M9.6 5.4 L15.2 12 L9.6 18.6",

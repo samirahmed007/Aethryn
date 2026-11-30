@@ -22,11 +22,14 @@ export function SettingsView() {
   const toast = useToast();
   const [d, setD] = useState<AppSettings | null>(null);
   const [mcpRows, setMcpRows] = useState<McpStatus[]>([]);
+  const [presetRows, setPresetRows] = useState<{ id: string; name: string; description: string; tools: string[]; free: boolean; needsToken: boolean; keyEnv?: string }[]>([]);
+  const [presetTokens, setPresetTokens] = useState<Record<string, string>>({});
   const [mcpForm, setMcpForm] = useState({ id: "", name: "", transport: "http" as "http" | "stdio", url: "", command: "", args: "" });
   const loadMcp = async () => {
     try {
-      const r = await api<{ statuses: McpStatus[] }>("/api/mcp");
+      const r = await api<{ statuses: McpStatus[]; presets?: { id: string; name: string; description: string; tools: string[]; free: boolean; needsToken: boolean; keyEnv?: string }[] }>("/api/mcp");
       setMcpRows(r.statuses);
+      if (r.presets) setPresetRows(r.presets);
     } catch { /* ignore */ }
   };
   useEffect(() => {
@@ -129,7 +132,50 @@ node desktop/aethryn-tray.js
 
         <section className="card space-y-3 p-5">
           <h3 className="flex items-center gap-2 text-[14px] font-semibold"><Plug size={16} className="text-accent2" /> MCP servers</h3>
-          <p className="text-[12.5px] text-muted">Connect any <a href="https://modelcontextprotocol.io" target="_blank" rel="noreferrer" className="text-accent2 underline">Model Context Protocol</a> server and its tools are added to the agent&rsquo;s tool belt.</p>
+          <p className="text-[12.5px] text-muted">Connect any <a href="https://modelcontextprotocol.io" target="_blank" rel="noreferrer" className="text-accent2 underline">Model Context Protocol</a> server and its tools are added to the agent&rsquo;s tool belt &ndash; in the Playground as well as in Agent mode.</p>
+
+          {/* Built-in catalogue */}
+          <div className="rounded-xl bg-panel2 p-3.5">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[12.5px] font-semibold">Built-in servers</span>
+              <span className="text-[11px] text-faint">Free &middot; switch on the ones you want</span>
+            </div>
+            {presetRows.map((p) => {
+              const on = mcpRows.some((m) => m.id === p.id);
+              return (
+                <div key={p.id} className="flex flex-wrap items-center gap-3 border-t border-line/60 py-2.5 first:border-0">
+                  <div className="min-w-[180px] flex-1">
+                    <div className="flex items-center gap-2 text-[13px] font-semibold">
+                      {p.name}
+                      {p.free ? <span className="badge badge-green text-[9.5px]">free</span> : <span className="badge badge-amber text-[9.5px]">key</span>}
+                    </div>
+                    <div className="text-[11.5px] leading-snug text-muted">{p.description}</div>
+                    <div className="mt-1 flex flex-wrap gap-1">{p.tools.slice(0, 5).map((t) => <span key={t} className="rounded bg-panel px-1.5 py-0.5 font-mono text-[9.5px] text-faint">{t}</span>)}</div>
+                  </div>
+                  {p.needsToken && (
+                    <input className="input !h-8 w-full max-w-[190px] text-[12px]" type="password" placeholder={p.keyEnv ?? "API token"} value={presetTokens[p.id] ?? ""} onChange={(e) => setPresetTokens({ ...presetTokens, [p.id]: e.target.value })} />
+                  )}
+                  <button
+                    className={cx("btn btn-sm", on && "!bg-accent/15 !text-accent2")}
+                    onClick={async () => {
+                      if (on) {
+                        await api("/api/mcp", { json: { action: "remove", id: p.id } });
+                        toast(`${p.name} disabled`);
+                      } else {
+                        const r = await api<{ ok: boolean; error?: string }>("/api/mcp", { json: { action: "add-preset", id: p.id, token: presetTokens[p.id] ?? "" } });
+                        if (r.ok) toast(`${p.name} enabled`);
+                        else toast(r.error ?? "Could not enable the server", "err");
+                      }
+                      loadMcp();
+                    }}
+                  >
+                    {on ? "Disable" : "Enable"}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
           {mcpRows.map((m) => (
             <div key={m.id} className="rounded-xl bg-panel2 p-3.5">
               <div className="flex flex-wrap items-center gap-3">

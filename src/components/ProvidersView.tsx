@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useMemo, useState } from "react";
-import { Plus, Server, Eye, EyeOff, RefreshCw, PlugZap, Trash2, ExternalLink, Save, Power, PowerOff, KeyRound, Zap, Info } from "lucide-react";
+import { Plus, Server, Eye, EyeOff, RefreshCw, PlugZap, Trash2, ExternalLink, Save, Power, PowerOff, KeyRound, Zap, Info, Wand2 } from "lucide-react";
 import { Chevron, Disclosure } from "./icons";
 import { useApp } from "./AppData";
 import { Checkbox, Empty, PageHeader, PanelToggle, SearchBox, Spinner, Toggle, cx, useToast } from "./ui";
@@ -150,7 +150,7 @@ function Editor({ initial, isNew, onSaved, onDeleted, onCancel }: { initial: P; 
   const toast = useToast();
   const [d, setD] = useState<P>(initial);
   const [showKey, setShowKey] = useState(false);
-  const [busy, setBusy] = useState<"" | "save" | "fetch" | "test">("");
+  const [busy, setBusy] = useState<"" | "save" | "fetch" | "test" | "auto-endpoints">("");
   const [adv, setAdv] = useState(isNew ?? false);
   const [testRes, setTestRes] = useState<{ ok: boolean; msg: string } | null>(null);
   const set = <K extends keyof P>(k: K, v: P[K]) => setD((x) => ({ ...x, [k]: v }));
@@ -175,7 +175,7 @@ function Editor({ initial, isNew, onSaved, onDeleted, onCancel }: { initial: P; 
     } catch (e) { toast((e as Error).message, "err"); }
     setBusy("");
   };
-  const act = async (action: "fetch" | "test") => {
+  const act = async (action: "fetch" | "test" | "auto-endpoints") => {
     if (dirty && !isNew) await api(`/api/providers/${d.id}`, { method: "PATCH", json: d });
     setBusy(action);
     setTestRes(null);
@@ -185,6 +185,10 @@ function Editor({ initial, isNew, onSaved, onDeleted, onCancel }: { initial: P; 
         toast(r.ok ? `Fetched ${r.total} models (${r.added} new)` : "Fetch failed – see Logs", r.ok ? "ok" : "err");
         setTestRes({ ok: !!r.ok, msg: r.ok ? `Fetched ${r.total} models · ${r.added} new` : r.error ?? "failed" });
         await reload();
+      } else if (action === "auto-endpoints") {
+        toast(r.ok ? (r.message ?? "Endpoints configured") : "Nothing to configure", r.ok ? "ok" : "info");
+        setTestRes({ ok: !!r.ok, msg: r.message ?? "Endpoints are already configured" });
+        if (r.ok) await reload();
       } else setTestRes({ ok: !!r.ok, msg: r.ok ? `${r.message} (${r.ms}ms)` : r.error ?? "failed" });
     } catch { /* logged */ }
     setBusy("");
@@ -236,6 +240,7 @@ function Editor({ initial, isNew, onSaved, onDeleted, onCancel }: { initial: P; 
         <div className="flex flex-wrap items-center gap-2 pt-1">
           {!isNew && <button className="btn" onClick={() => act("test")} disabled={!!busy}>{busy === "test" ? <Spinner /> : <PlugZap size={14} />} Test connection</button>}
           {!isNew && <button className="btn" onClick={() => act("fetch")} disabled={!!busy || !d.modelsPath}>{busy === "fetch" ? <Spinner /> : <RefreshCw size={14} />} Auto-fetch models</button>}
+          {!isNew && <button className="btn" onClick={() => act("auto-endpoints")} disabled={!!busy} title="Fill in the chat, model, image and video paths that match this provider's adapter">{busy === "auto-endpoints" ? <Spinner /> : <Wand2 size={14} />} Auto-configure endpoints</button>}
           <button className="btn btn-primary" onClick={save} disabled={!!busy || (!dirty && !isNew)}>{busy === "save" ? <Spinner /> : <Save size={14} />} {isNew ? "Create provider" : "Save changes"}</button>
           {isNew && <button className="btn" onClick={onCancel}>Cancel</button>}
           {!isNew && !initial.builtin && <button className="btn btn-danger ml-auto" onClick={del}><Trash2 size={14} /> Delete</button>}

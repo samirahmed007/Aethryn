@@ -7,6 +7,15 @@ export const maxDuration = 60;
 export async function POST(req: Request) {
   await ensureSeed();
   const body = (await req.json()) as ChatReq;
+  // Ensure the session workspace exists before the agent starts writing into it.
+  if (body.sessionId) {
+    try {
+      const { sessionRoot } = await import("@/lib/session-workspace");
+      sessionRoot(body.sessionId);
+    } catch {
+      /* an invalid session id simply falls back to the shared workspace */
+    }
+  }
   const enc = new TextEncoder();
   const ac = new AbortController();
   req.signal.addEventListener("abort", () => ac.abort());

@@ -13,8 +13,12 @@ agentic workflows with skills and sub-agents, live provider health, and hard cos
 | Area | Capability |
 | --- | --- |
 | **Routing** | Health-aware ordering, automatic circuit breaker, cost/latency/free strategies, per-request model pinning, chain fallbacks. |
+| **Long output** | Every upstream call gets an explicit, model-aware `max_tokens` budget. When a provider cuts a reply Aethryn **resumes it exactly where it stopped**, de-duplicates anything the model repeats, and never shows a half-finished answer. |
 | **Z.AI free tier** | `glm-4.7-flash`, `glm-4.5-flash`, `glm-4.6v-flash` — **$0 forever**, standard API + Coding Plan + Anthropic-compatible endpoints. |
-| **Agentic** | 21 skills with progressive disclosure, 6 sub-agents, 23 tools with permission tiers, plan → execute → verify loop, MCP servers. |
+| **Agentic** | 26 skills with progressive disclosure, 6 sub-agents, 24 tools with permission tiers, plan → execute → verify loop, per-session workspaces. |
+| **Patches** | Changing an existing file is a **proposal**: the agent submits a diff, you see it, you approve it. Nothing is written before you say yes. |
+| **MCP** | Ten built-in MCP servers with one-click enable/disable, plus any custom HTTP or stdio server. MCP tools work in the **Playground** as well as in Agent mode. |
+| **Media** | Image and video endpoints are **auto-configured** per provider adapter; the studio fetches the live model catalogue and lists what each provider can actually do. |
 | **Gateway** | OpenAI-compatible *and* Anthropic-compatible APIs, scoped API keys, RPM/daily quotas, semantic response cache, per-request cost headers. |
 | **Observability** | Live provider health, EMA latency, success rates, trip logs, cost & token analytics, per-key usage. |
 | **Zero-config** | Runs with **no database** — PGlite (WASM Postgres) in-process. Point `DATABASE_URL` at Postgres and it switches automatically. |
@@ -29,8 +33,13 @@ npm run build && npm start        # http://localhost:3000
 ```
 
 That's it. With no `DATABASE_URL` Aethryn boots an embedded PGlite database, applies migrations and
-seeds 31 providers / 115+ models automatically. Add a key in the UI (or `PROVIDER_*` env vars) and
+seeds 32 providers / 120+ models automatically. Add a key in the UI (or `PROVIDER_*` env vars) and
 start routing.
+
+### Running with no key at all
+
+`API Free LLM` (`https://api.apisfreellm.com/v1`) needs no account and no API key — it is enabled
+out of the box and is the quickest way to try a long answer or the full agentic workflow.
 
 ### Environment
 
@@ -95,7 +104,7 @@ verify → delegate** — rather than a single "give it tools and hope".
 user request
    │
    ├─ skill matching (rankSkills)      → inject the best-matching SKILL.md bodies
-   ├─ tool belt exposed to the model   → 23 tools, tiered by permission
+   ├─ tool belt exposed to the model   → 24 tools, tiered by permission
    ├─ model turn ──► tool calls ──► parallel execution → results appended
    ├─ spawn_agent  → specialised sub-agent runs its own tool loop
    ├─ verify       → independent `verify` sub-agent reviews the result
@@ -103,7 +112,7 @@ user request
    └─ final answer + cost + steps + todos
 ```
 
-**Tools (23)** are grouped by permission tier — `safe`, `workspace`, `exec`, `network`,
+**Tools (24)** are grouped by permission tier — `safe`, `workspace`, `exec`, `network`,
 `destructive` — so you always know what an agent can reach. Tools marked parallel-safe are batched
 into a single round trip; serial tools run in sequence.
 
@@ -111,13 +120,65 @@ into a single round trip; serial tools run in sequence.
 tool allow-list and step budget. A sub-agent reuses the provider that already works for the parent
 turn, so it never burns a second provider's quota.
 
-**Skills (21)** use progressive disclosure, exactly like Claude Code's `SKILL.md` format: YAML
+**Skills (26)** use progressive disclosure, exactly like Claude Code's `SKILL.md` format: YAML
 frontmatter (`name`, `description`, `category`, `tools`) plus a Markdown body that is only injected
 when it matches the request. Drop your own skills in `workspace/skills/<id>/SKILL.md` and they are
 picked up automatically and ranked alongside the built-ins.
 
-**MCP:** register any Model Context Protocol server (HTTP or stdio) in *Settings → MCP servers*; its
-tools are injected into the agent belt namespaced as `mcp__<server>__<tool>`.
+**MCP:** ten servers are built in — Sequential Thinking, Filesystem, Memory, Everything (reference),
+Git, Context7, DuckDuckGo Search, GitHub, Brave Search and Playwright — each switched on or off with
+one click in *Settings → MCP servers*, no key needed for the free ones. Register any other HTTP or
+stdio server by hand. A connected server's tools are injected namespaced as
+`mcp__<server>__<tool>` and work in the **Playground** as well as in Agent mode.
+
+---
+
+## Never a truncated answer
+
+Free OpenAI-compatible providers usually apply their own small output cap unless the request asks
+for more. Aethryn now handles this end to end:
+
+1. **An explicit budget.** Every upstream request carries a model-aware `max_tokens`
+   (`max_completion_tokens` for reasoning families such as o-series and gpt-5), sized against the
+   model's real context window and clamped so the prompt always fits.
+2. **Graceful downgrade.** If a provider rejects the budget, Aethryn halves it and retries rather
+   than failing the request.
+3. **Automatic continuation.** When a reply still ends early — an explicit `finish_reason: length`,
+   a dropped connection, or text that plainly stops mid-sentence — Aethryn resumes **exactly where
+   it stopped**, quoting the tail of the partial answer so the model picks up mid-thought instead of
+   starting over.
+4. **No duplicates, no loops.** A continuation that re-sends what you already read is de-duplicated
+   *before* it reaches you, and a continuation that produces nothing new ends the turn instead of
+   looping.
+5. **Context compaction.** When the conversation approaches the model's limit it is condensed
+   automatically so the task can keep going.
+
+---
+
+## Per-session workspaces and reviewed patches
+
+Every Playground chat owns a workspace directory. The agent writes files, installs dependencies,
+runs builds and tests **inside that session's folder** — two conversations never share files.
+
+Improving a file that already exists is a **proposal**, not a silent rewrite:
+
+- the agent calls `patch_file` with exact-match edits, a unified diff, or new content;
+- Aethryn computes the diff and shows it to you;
+- nothing is written until you press **Apply**; **Discard** throws it away.
+
+A built-in diff engine (LCS-based, dependency-free) produces standard `diff -u` output, and exact
+edits fail loudly when the target text no longer matches rather than corrupting the file.
+
+---
+
+## Media & endpoints
+
+Image and video adapters know how each platform is actually shaped — OpenAI's `images/generations`,
+Gemini's `:generateContent` with an `IMAGE` response modality, Cloudflare Workers AI's `run/{model}`,
+fal.ai, Replicate and Pollinations. **Auto-configure endpoints** fills in the correct chat, models,
+image and video paths for the selected adapter, and *Refresh models* in Media Studio pulls the live
+catalogue from every enabled provider so both the image and video sections list exactly what can be
+generated right now.
 
 ---
 

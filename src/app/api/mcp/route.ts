@@ -1,8 +1,10 @@
 import { json, bad, wrap } from "@/lib/api";
 import { getSettings, setSettings } from "@/lib/store";
 import { connectServer, disconnectAll, serverStatuses, type McpServerConfig } from "@/lib/mcp";
+import { MCP_PRESETS, presetToConfig } from "@/lib/mcp-presets";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 function configs(): McpServerConfig[] {
   const raw = (globalThis as typeof globalThis & { __aethMcpConfig?: McpServerConfig[] }).__aethMcpConfig;
@@ -15,7 +17,18 @@ export const GET = wrap(async () => {
   const statuses = serverStatuses(list);
   // Merge the configuration back in so the UI can render the URL/command of each server.
   const merged = statuses.map((s) => ({ ...s, ...(list.find((c) => c.id === s.id) ?? {}) }));
-  return json({ configs: list, statuses: merged });
+  const presets = MCP_PRESETS.map((p) => ({
+    id: p.id,
+    name: p.name,
+    description: p.description,
+    tools: p.tools,
+    free: p.free,
+    needsToken: !!p.keyEnv,
+    keyEnv: p.keyEnv,
+    keyUrl: p.keyUrl,
+    category: p.category,
+  }));
+  return json({ configs: list, statuses: merged, presets });
 });
 
 export const POST = wrap(async (req) => {
@@ -45,6 +58,20 @@ export const POST = wrap(async (req) => {
     await setSettings({ mcpServers: list } as never);
     const st2 = await connectServer(cfg);
     return json({ ok: true, status: st2 });
+  }
+
+  if (action === "add-preset") {
+    const preset = MCP_PRESETS.find((p) => p.id === b.id);
+    if (!preset) return bad("Unknown built-in MCP server.");
+    const token = b.token ? String(b.token) : "";
+    if (preset.keyEnv && !token) return bad(`${preset.name} needs an API token.`);
+    const cfg = presetToConfig(preset, token);
+    const i = list.findIndex((x) => x.id === cfg.id);
+    if (i >= 0) list[i] = cfg;
+    else list.push(cfg);
+    await setSettings({ mcpServers: list } as never);
+    const st2 = await connectServer(cfg);
+    return json({ ok: st2.connected, status: st2, error: st2.error });
   }
 
   if (action === "connect") {

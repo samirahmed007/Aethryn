@@ -90,6 +90,33 @@ export function Studio() {
     const t = setTimeout(() => load(), 0);
     return () => clearTimeout(t);
   }, [load]);
+
+  /* Auto-fetch the live model catalogue of every enabled provider so the image and video
+     sections always list what the providers can actually do. The endpoints are configured
+     automatically first, which is what makes a newly added provider work without typing a
+     single path. */
+  const [fetching, setFetching] = useState(false);
+  const refreshModels = useCallback(async (silent = false) => {
+    setFetching(true);
+    try {
+      const r = await api<{ refreshed: number; added: number; failed: number }>("/api/providers/fetch-all", { json: { autoEndpoints: true }, quiet: true });
+      if (!silent && r.added > 0) toast(`Discovered ${r.added} new model${r.added === 1 ? "" : "s"} across ${r.refreshed} provider${r.refreshed === 1 ? "" : "s"}`);
+      else if (!silent && r.failed > 0) toast(`${r.failed} provider${r.failed === 1 ? "" : "s"} could not be reached`, "info");
+      else if (!silent) toast("Model catalogue is up to date");
+      window.dispatchEvent(new CustomEvent("aethryn:models"));
+    } catch (e) {
+      if (!silent) toast((e as Error).message, "err");
+    } finally {
+      setFetching(false);
+    }
+  }, [toast]);
+  useEffect(() => {
+    // Once per browser session – the catalogue does not change every minute.
+    if (sessionStorage.getItem("aeth.st.fetched")) return;
+    sessionStorage.setItem("aeth.st.fetched", "1");
+    const t = setTimeout(() => void refreshModels(true), 900);
+    return () => clearTimeout(t);
+  }, [refreshModels]);
   const active = items.some((i) => i.status === "pending" || i.status === "running");
   useEffect(() => { if (!active) return; const t = setInterval(load, 2500); return () => clearInterval(t); }, [active, load]);
   useEffect(() => {
@@ -116,7 +143,7 @@ export function Studio() {
     const onPaste = (e: ClipboardEvent) => { const fs = [...(e.clipboardData?.files ?? [])].filter((f) => f.type.startsWith("image/")); if (fs.length && !(e.target as HTMLElement)?.closest?.("input,textarea[data-nopaste]")) addRefs(fs); };
     window.addEventListener("paste", onPaste);
     return () => window.removeEventListener("paste", onPaste);
-  }); // eslint-disable-line react-hooks/exhaustive-deps
+  });
 
   const enhance = async () => {
     if (!prompt.trim()) return toast("Write a short idea first", "info");
@@ -184,7 +211,15 @@ export function Studio() {
       </div>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4">
         {noModels && <div className="flex gap-2 rounded-xl bg-warn/10 p-3 text-[12.5px] text-warn"><AlertTriangle size={15} className="mt-0.5 flex-none" /><span>No {kind} models are ready. Enable <b>Pollinations</b> (free, no key){kind === "video" ? ", fal.ai, Replicate or OpenAI" : " or add a key for Together / OpenAI / fal"} in Providers.</span></div>}
-        <div><label className="label">Model</label><ModelPicker type={kind} value={model} onChange={kind === "image" ? setImgModel : setVidModel} className="w-full [&>button]:w-full [&>button]:justify-between" /></div>
+        <div>
+          <div className="mb-1 flex items-center justify-between">
+            <label className="label !mb-0">Model</label>
+            <button className="btn btn-ghost btn-sm !h-6 !px-2 text-[10.5px]" onClick={() => void refreshModels()} disabled={fetching} title="Fetch the live model list from every enabled provider">
+              <RefreshCw size={11} className={fetching ? "animate-spin" : ""} /> {fetching ? "Scanning…" : "Refresh models"}
+            </button>
+          </div>
+          <ModelPicker type={kind} value={model} onChange={kind === "image" ? setImgModel : setVidModel} className="w-full [&>button]:w-full [&>button]:justify-between" />
+        </div>
 
         {kind === "video" && (
           <div className="grid grid-cols-3 gap-1 rounded-xl bg-panel p-1 ring-1 ring-line">

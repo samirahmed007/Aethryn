@@ -149,6 +149,59 @@ async function imgOpenAI(p: Provider, model: string, a: MediaParams): Promise<Ou
   throw new Error("Provider response had no image data.");
 }
 
+/* ---------------- Google Gemini (native image model) ---------------- */
+
+/**
+ * Gemini's image models (`gemini-2.5-flash-image`, `gemini-3-pro-image`) are not exposed
+ * through an OpenAI-compatible `images/generations` route – they are reached with
+ * `generateContent` and a response modality of `IMAGE`. The binary arrives inline as base64.
+ */
+async function imgGemini(p: Provider, model: string, a: MediaParams): Promise<Out> {
+  const tpl = p.imagePath || "/models/{{model}}:generateContent";
+  const path = tpl.replace("{{model}}", encodeURIComponent(model));
+  const url = providerUrl(p, path);
+  const parts: Record<string, unknown>[] = [{ text: a.prompt }];
+  for (const r of a.refImages ?? []) {
+    const m = r.match(/^data:([^;]+);base64,(.*)$/s);
+    if (m) parts.push({ inline_data: { mime_type: m[1], data: m[2] } });
+  }
+  const body = {
+    contents: [{ role: "user", parts }],
+    generationConfig: { responseModalities: ["IMAGE", "TEXT"] },
+  };
+  const j = await jsonReq(url, { method: "POST", headers: authHeaders(p), body: JSON.stringify(body) }, 600000);
+  const cands = j?.candidates ?? [];
+  for (const c of cands) {
+    const inline = (c?.content?.parts ?? []).find((x: any) => x?.inlineData?.data || x?.inline_data?.data);
+    const data = inline?.inlineData?.data ?? inline?.inline_data?.data;
+    const mime = inline?.inlineData?.mimeType ?? inline?.inline_data?.mime_type ?? "image/png";
+    if (data) return { data: Buffer.from(data, "base64"), mime };
+  }
+  throw new Error("Gemini returned no inline image data.");
+}
+
+/* ---------------- Cloudflare Workers AI ---------------- */
+
+/**
+ * Cloudflare Workers AI runs a model through `POST /run/{model}` and answers with a
+ * base64 payload in `result.image` (or `result` directly for some models).
+ */
+async function imgCloudflare(p: Provider, model: string, a: MediaParams): Promise<Out> {
+  const tpl = p.imagePath || "/run/{{model}}";
+  const url = providerUrl(p, tpl.replace("{{model}}", encodeURIComponent(model)));
+  const { width, height } = a.width && a.height ? { width: a.width, height: a.height } : dimsFor(a.aspect);
+  const body: Record<string, unknown> = { prompt: a.prompt, num_steps: a.steps ?? 4, width, height };
+  if (a.seed != null) body.seed = a.seed;
+  if (a.negative) body.negative_prompt = a.negative;
+  const j = await jsonReq(url, { method: "POST", headers: authHeaders(p), body: JSON.stringify(body) }, 600000);
+  const r = j?.result ?? j;
+  const b64 = typeof r === "string" ? r : r?.image ?? r?.images?.[0] ?? r?.b64_json;
+  if (typeof b64 === "string" && b64) return { data: Buffer.from(b64, "base64"), mime: "image/png" };
+  const u = typeof r === "object" ? r?.url : undefined;
+  if (typeof u === "string") return resolveOutput(u);
+  throw new Error("Cloudflare Workers AI returned no image data.");
+}
+
 /* ---------------- fal ---------------- */
 
 async function falRun(p: Provider, model: string, input: Record<string, unknown>, kind: Kind, progress: Progress): Promise<Out> {
@@ -320,6 +373,10 @@ async function runTarget(kind: Kind, t: Target, a: MediaParams, progress: Progre
       return kind === "image" ? imgPollinations(p, t.modelId, a) : vidPollinations(p, t.modelId, a, progress);
     case "openai":
       return kind === "image" ? imgOpenAI(p, t.modelId, a) : vidOpenAI(p, t.modelId, a, progress);
+    case "gemini":
+      return imgGemini(p, t.modelId, a);
+    case "cloudflare":
+      return imgCloudflare(p, t.modelId, a);
     case "fal":
       return falRun(p, t.modelId, falInput(kind, t.modelId, a), kind, progress);
     case "replicate":

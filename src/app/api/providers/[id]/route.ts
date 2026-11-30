@@ -4,6 +4,7 @@ import { eq } from "drizzle-orm";
 import { json, bad, wrap } from "@/lib/api";
 import { addLog } from "@/lib/store";
 import { fetchProviderModels, callTarget, classify, streamEvents } from "@/lib/router";
+import { suggestEndpoints } from "@/lib/endpoints";
 
 export const dynamic = "force-dynamic";
 
@@ -33,7 +34,8 @@ export const DELETE = wrap<{ id: string }>(async (_req, { id }) => {
 });
 
 export const POST = wrap<{ id: string }>(async (req, { id }) => {
-  const { action } = await req.json();
+  const b = (await req.json()) as { action?: string; force?: boolean };
+  const action = b.action ?? "";
   const [p] = await db.select().from(providers).where(eq(providers.id, id));
   if (!p) return bad("Provider not found.", 404);
 
@@ -61,6 +63,17 @@ export const POST = wrap<{ id: string }>(async (req, { id }) => {
       await addLog("error", "providers", `${p.name}: could not fetch models – ${msg}`, { provider: id, url: p.baseUrl + p.modelsPath });
       return json({ ok: false, error: msg });
     }
+  }
+
+  if (action === "auto-endpoints") {
+    const next = suggestEndpoints(p, !!b.force);
+    if (!Object.keys(next).length) {
+      return json({ ok: true, changed: false, message: `All endpoints for ${p.name} are already configured.` });
+    }
+    await db.update(providers).set(next).where(eq(providers.id, id));
+    const [row] = await db.select().from(providers).where(eq(providers.id, id));
+    await addLog("success", "providers", `${p.name}: auto-configured ${Object.keys(next).join(", ")}.`);
+    return json({ ok: true, changed: true, provider: row, message: `Auto-configured ${Object.keys(next).join(", ")}.` });
   }
 
   if (action === "test") {

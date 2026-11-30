@@ -7,6 +7,7 @@ import { deflateSync } from "node:zlib";
 import { getHealth, isTripped, healthScore, recordFailure, recordSuccess, type HealthRow } from "./health";
 import { priceFor } from "./pricing";
 import { zaiModel, zaiThinkingParams } from "./zai";
+import { resolveOutputBudget, reduceOutputBudget, isOutputBudgetRejection, type OutputBudget } from "./output";
 
 export type Provider = typeof providers.$inferSelect;
 export type ModelRow = typeof models.$inferSelect;
@@ -460,6 +461,14 @@ export async function runChat(requested: string, body: Record<string, unknown>, 
     const single = plan.stopAfterFirst || p.singleAttempt || !!t.row?.singleAttempt;
     const attempts = single ? 1 : 1 + Math.max(0, Math.min(3, p.retries));
     let url = "";
+    // The explicit output ceiling for this target. It is stated on every request so the
+    // provider never applies its own (often tiny) default and cuts the answer off.
+    let budget: OutputBudget | null = resolveOutputBudget(
+      t.modelId,
+      t.row?.contextLength ?? 0,
+      estimateTokens(JSON.stringify(body.messages ?? [])),
+      typeof body.max_tokens === "number" ? body.max_tokens : 0,
+    );
     for (let a = 0; a < attempts; a++) {
       let f: Failure | null = null;
       const attemptStart = Date.now();
@@ -467,6 +476,11 @@ export async function runChat(requested: string, body: Record<string, unknown>, 
         url = providerUrl(p, p.chatPath);
         const payload: Record<string, unknown> = { ...(p.params ?? {}), ...body, model: t.modelId };
         payload.messages = adaptMessages(payload.messages as Msg[], t.row);
+        // Always state the output budget explicitly. `max_tokens` is removed first so a
+        // caller-supplied value cannot conflict with the resolved one.
+        delete payload.max_tokens;
+        delete payload.max_completion_tokens;
+        if (budget) payload[budget.field] = budget.tokens;
         // Z.AI / GLM exposes its reasoning trace only when "thinking" is explicitly enabled.
         if (opts.thinking) {
           const zm = zaiModel(t.modelId);
@@ -502,6 +516,13 @@ export async function runChat(requested: string, body: Record<string, unknown>, 
         f = classify(t, undefined, "", e, url);
       }
       failures.push(f!);
+      // The provider refused our output ceiling – retry with a smaller one before giving up.
+      if (budget && isOutputBudgetRejection(f!.body ?? "", f!.status)) {
+        const smaller = reduceOutputBudget(budget.tokens);
+        await addLog("warn", src, `${p.name} · ${t.modelId}: refused an output ceiling of ${budget.tokens} tokens – ${smaller ? `retrying with ${smaller}` : "retrying without one"}.`, { requested, provider: p.id, model: t.modelId });
+        budget = smaller ? { ...budget, tokens: smaller } : null;
+        if (smaller) continue;
+      }
       await addLog("error", src, `${p.name} · ${t.modelId}: ${f!.reason}`, { requested, provider: p.id, model: t.modelId, status: f!.status, url: f!.url, response: f!.body, attempt: a + 1, of: attempts });
       // Only genuine upstream problems count against the provider's health – a 404 for a missing
       // model or a rejected request is the caller's fault, not the provider's.
