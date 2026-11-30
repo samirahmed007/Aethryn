@@ -8,6 +8,7 @@ import {
   readSessionFile,
   saveSessionFile,
   sessionRoot,
+  sessionsAreEphemeral,
 } from "@/lib/session-workspace";
 import { addLog } from "@/lib/store";
 
@@ -26,6 +27,7 @@ export const GET = wrap<{ id: string }>(async (_req, { id }) => {
       ok: true,
       session: id,
       root: sessionRoot(id),
+      ephemeral: sessionsAreEphemeral(),
       files: listSessionFiles(id),
       patches: listPatches(id).map((p) => ({
         id: p.id,

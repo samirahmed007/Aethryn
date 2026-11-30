@@ -151,16 +151,18 @@ export function SessionFilesPanel({
   const [viewing, setViewing] = useState<{ path: string; text: string } | null>(null);
   const [active, setActive] = useState<SessionPatch | null>(null);
   const [busyId, setBusyId] = useState("");
+  const [ephemeral, setEphemeral] = useState(false);
   const mounted = useRef(true);
 
   const load = useCallback(async () => {
     if (!sessionId) return;
     setLoading(true);
     try {
-      const r = await api<{ files: SessionFile[]; patches: SessionPatch[] }>(`/api/sessions/${sessionId}/files`, { quiet: true });
+      const r = await api<{ files: SessionFile[]; patches: SessionPatch[]; ephemeral?: boolean }>(`/api/sessions/${sessionId}/files`, { quiet: true });
       if (!mounted.current) return;
       setFiles(r.files ?? []);
       setPatches(r.patches ?? []);
+      setEphemeral(!!r.ephemeral);
       const pending = (r.patches ?? []).find((p) => p.status === "pending");
       setActive((cur) => cur ?? pending ?? null);
     } catch (e) {
@@ -257,6 +259,12 @@ export function SessionFilesPanel({
               <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
             </button>
           </div>
+
+          {ephemeral && (
+            <div className="rounded-xl bg-warn/10 p-3 text-[12px] leading-snug text-warn">
+              This deployment stores sessions in temporary storage, so the files live only as long as the server instance. Run Aethryn yourself to keep them permanently.
+            </div>
+          )}
 
           {loading && !files.length ? (
             <div className="grid place-items-center py-10 text-muted">

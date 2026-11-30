@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { WS_ROOT, runInRoot, currentRoot, safe, writeFile, readText, tree, mkdir, removePath, relOf } from "./workspace";
@@ -10,9 +11,41 @@ import { diffLines, applyEdits, applyUnifiedDiff, type Edit } from "./patch";
  * Every Playground conversation owns a directory under `<workspace>/_sessions/<sessionId>`.
  * The agent runs inside that directory, so files it writes, commands it runs and projects it
  * builds belong to that conversation and cannot leak into another one.
+ *
+ * On a serverless platform the deployment directory is read-only, so the sessions fall back
+ * to the platform's temporary directory. There they live for the lifetime of the instance
+ * rather than forever – a local or self-hosted install keeps them for good.
  */
 
 export const SESSIONS_DIR = path.join(WS_ROOT, "_sessions");
+
+/** The directory the session folders actually live in. */
+let sessionsBase: string | null = null;
+
+export function sessionsRoot(): string {
+  if (sessionsBase) return sessionsBase;
+  const candidates = [SESSIONS_DIR, path.join(os.tmpdir(), "aethryn-sessions")];
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      // Prove it is writable – a read-only mount fails only on the first write.
+      const probe = path.join(dir, ".probe");
+      fs.writeFileSync(probe, "ok");
+      fs.rmSync(probe, { force: true });
+      sessionsBase = dir;
+      return dir;
+    } catch {
+      /* try the next candidate */
+    }
+  }
+  sessionsBase = SESSIONS_DIR;
+  return sessionsBase;
+}
+
+/** True when the session workspaces survive only for the lifetime of the process. */
+export function sessionsAreEphemeral(): boolean {
+  return !sessionsRoot().startsWith(WS_ROOT);
+}
 
 /** Sanitise a session identifier so it can never escape the sessions directory. */
 export function sessionKey(sessionId: string): string {
@@ -25,14 +58,14 @@ export function sessionKey(sessionId: string): string {
 }
 
 export function sessionRoot(sessionId: string): string {
-  const root = path.join(SESSIONS_DIR, sessionKey(sessionId));
+  const root = path.join(sessionsRoot(), sessionKey(sessionId));
   fs.mkdirSync(root, { recursive: true });
   return root;
 }
 
 export function sessionExists(sessionId: string): boolean {
   try {
-    return fs.existsSync(path.join(SESSIONS_DIR, sessionKey(sessionId)));
+    return fs.existsSync(path.join(sessionsRoot(), sessionKey(sessionId)));
   } catch {
     return false;
   }
@@ -120,21 +153,19 @@ export type PendingPatch = {
   previous?: string;
 };
 
-const PATCH_DIR = path.join(SESSIONS_DIR, ".patches");
-
 function patchFile(sessionId: string, id: string): string {
-  return path.join(PATCH_DIR, sessionKey(sessionId), `${id}.json`);
+  return path.join(sessionsRoot(), ".patches", sessionKey(sessionId), `${id}.json`);
 }
 
 export function savePatch(p: PendingPatch): PendingPatch {
-  const dir = path.join(PATCH_DIR, sessionKey(p.sessionId));
+  const dir = path.join(sessionsRoot(), ".patches", sessionKey(p.sessionId));
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(patchFile(p.sessionId, p.id), JSON.stringify(p, null, 2));
   return p;
 }
 
 export function listPatches(sessionId: string): PendingPatch[] {
-  const dir = path.join(PATCH_DIR, sessionKey(sessionId));
+  const dir = path.join(sessionsRoot(), ".patches", sessionKey(sessionId));
   if (!fs.existsSync(dir)) return [];
   const out: PendingPatch[] = [];
   for (const f of fs.readdirSync(dir)) {
@@ -321,14 +352,15 @@ export function readSessionFile(sessionId: string, rel: string): { text: string;
 
 /** Remove every session workspace except the ones listed in `keep`. */
 export function pruneSessions(keep: string[] = [], maxAgeMs = 1000 * 60 * 60 * 24 * 14) {
-  if (!fs.existsSync(SESSIONS_DIR)) return 0;
+  const base = sessionsRoot();
+  if (!fs.existsSync(base)) return 0;
   const keepSet = new Set(keep.map((k) => sessionKey(k)));
   let removed = 0;
   const now = Date.now();
-  for (const d of fs.readdirSync(SESSIONS_DIR)) {
+  for (const d of fs.readdirSync(base)) {
     if (d === ".patches") continue;
     if (keepSet.has(d)) continue;
-    const abs = path.join(SESSIONS_DIR, d);
+    const abs = path.join(base, d);
     try {
       const st = fs.statSync(abs);
       if (!st.isDirectory()) continue;
