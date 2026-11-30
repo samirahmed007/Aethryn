@@ -29,9 +29,12 @@ export type AgentContext = {
    * The workspace root every file tool resolves against.
    *
    * When a chat session is active this is that session's own directory, so files written by
-   * the agent belong to the conversation and never leak into another one.
+   * the agent belong to the conversation and never leak into another one. When local access is
+   * switched on it is instead the folder on the real machine the user allowed.
    */
   root?: string;
+  /** Whether the root is the chat sandbox or a folder on the machine. */
+  rootKind?: "session" | "local";
   /** The chat session id – required for patch proposals. */
   sessionId?: string;
 };
@@ -40,6 +43,24 @@ export type ToolResult = { ok: boolean; output: string; files?: { path: string; 
 
 const clip = (s: string, head = 12000, tail = 16000) =>
   s.length > head + tail + 200 ? `${s.slice(0, head)}\n\n… [${s.length - head - tail} characters omitted] …\n\n${s.slice(-tail)}` : s;
+
+/**
+ * Append what the agent ran to the session's terminal log.
+ *
+ * The side panel shows this log live, so the user watches the agent's shell the way they
+ * would in a terminal – the same way a local coding agent shows its work.
+ */
+function logTerminal(ctx: AgentContext, text: string) {
+  try {
+    const root = ctx.root;
+    if (!root) return;
+    const dir = path.join(root, ".aethryn");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, "terminal.log"), `${text.replace(/\s+$/, "")}\n\n`);
+  } catch {
+    /* the log is a convenience, never a reason to fail a command */
+  }
+}
 
 function renderTree(nodes: ws.TreeNode[], indent = ""): string {
   return nodes
@@ -55,7 +76,7 @@ function renderTree(nodes: ws.TreeNode[], indent = ""): string {
 export async function executeTool(name: string, a: Record<string, any>, ctx: AgentContext): Promise<ToolResult> {
   // Run the tool inside the session workspace when one is active. The AsyncLocalStorage scope
   // keeps every relative path inside the tool rooted at the session directory.
-  if (ctx.root) return ws.runInRoot(ctx.root, () => runTool(name, a, ctx));
+  if (ctx.root) return ws.runInRootKind(ctx.root, ctx.rootKind ?? "session", () => runTool(name, a, ctx));
   return runTool(name, a, ctx);
 }
 
@@ -120,7 +141,7 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
           diff: typeof a.diff === "string" ? a.diff : undefined,
           content: typeof a.content === "string" ? a.content : undefined,
           kind: a.kind === "delete" ? "delete" : a.kind === "create" ? "create" : undefined,
-        });
+        }, { root: ctx.root, kind: ctx.rootKind });
         ctx.emit({ t: "patch", patch: { id: patch.id, path: patch.path, kind: patch.kind, title: patch.title, reason: patch.reason, diff: patch.diff, added: patch.added, removed: patch.removed } });
         return {
           ok: true,
@@ -154,11 +175,13 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
           const id = ws.startBackground(String(a.command), a.cwd ?? "");
           await new Promise((r) => setTimeout(r, 2500));
           const l = ws.bgLog(id, 3000);
+          logTerminal(ctx, `$ ${a.command}\n${l.log}\n[background ${id}]`);
           return { ok: true, output: `Started background process ${id} (${l.running ? "running" : "exited " + l.exitCode}).\n${l.log}` };
         }
         const t = Math.min(Number(a.timeout_sec) || ctx.settings.commandTimeoutSec, 3600);
         const r = await ws.runCommand(String(a.command), { cwd: a.cwd ?? "", timeoutSec: t, signal: ctx.signal });
         const head = r.timedOut ? `[timed out after ${t}s]\n` : "";
+        logTerminal(ctx, `$ ${a.command}\n${r.output}\n[exit ${r.code} · ${(r.ms / 1000).toFixed(1)}s]`);
         return { ok: r.code === 0 && !r.timedOut, output: `${head}${clip(r.output.trim()) || "(no output)"}\n[exit code ${r.code} · ${(r.ms / 1000).toFixed(1)}s]` };
       }
 
@@ -331,6 +354,8 @@ export async function agentSystemPrompt(st: Settings, root?: string): Promise<{ 
 - Prove your work before answering: run the build and the tests, or call evaluate with the acceptance criterion. Never claim something works that you did not run.
 - Use load_skill when a skill matches the task (see list below) and follow its instructions.
 - Deliver outputs with deliver_file (single files) or create_archive (ZIP bundles of multiple files/projects) so the user can download them.
+- Keep every deliverable inside one clearly named top-level folder with an index.html or README.md at its root, so the side panel can browse it, preview it and publish it.
+- The user can see your work live: the file tree, a code editor, a preview, your shell commands and a publish button are all in the side panel next to this conversation.
 - If a tool call fails, diagnose and adapt – try another approach rather than giving up.
 - Finish with a concise final answer: what you built/found, where files are, how to run/verify, and any caveats. Use Markdown.
 

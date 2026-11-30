@@ -1,6 +1,6 @@
 "use client";
 import { useEffect, useState } from "react";
-import { Settings as Cog, Save, Monitor, Search, Bot, Palette, Sparkles, Info, Terminal, Brain, Zap, Plug, Trash2 } from "lucide-react";
+import { Settings as Cog, Save, Monitor, Search, Bot, Palette, Sparkles, Info, Terminal, Brain, Zap, Plug, Trash2, FolderTree } from "lucide-react";
 import { useApp } from "./AppData";
 import { ModelPicker } from "./ModelPicker";
 import { CopyBtn, PageHeader, Toggle, cx, useToast } from "./ui";
@@ -70,6 +70,36 @@ export function SettingsView() {
           <Row title="Command timeout (seconds)"><input className="input !w-24" inputMode="numeric" value={d.commandTimeoutSec} onChange={(e) => num("commandTimeoutSec", e.target.value)} /></Row>
           <div><label className="label">Global system prompt (added to every Playground chat)</label><textarea className="input" rows={3} value={d.systemPrompt} onChange={(e) => set("systemPrompt", e.target.value)} placeholder="e.g. Prefer TypeScript. Be concise." /></div>
           <div className="hint">Workspace directory: <code className="text-accent2">{workspaceRoot}</code> (override with env <code>AETHRYN_WORKSPACE</code>)</div>
+        </section>
+
+        <section className="card space-y-3 p-5">
+          <h3 className="flex items-center gap-2 text-[14px] font-semibold"><FolderTree size={16} className="text-accent2" /> Workspace &amp; local environment</h3>
+          <Row title="Let the agent use the local environment" hint="Off by default. When on, the agent works in the folder below instead of its chat sandbox – the same freedom a local coding agent has.">
+            <Toggle on={d.agentLocalAccess} onChange={(v) => set("agentLocalAccess", v)} />
+          </Row>
+          {d.agentLocalAccess && (
+            <>
+              <div>
+                <label className="label">Folder the agent is allowed to use</label>
+                <input
+                  className="input font-mono !text-[12.5px]"
+                  value={d.agentLocalRoot}
+                  onChange={(e) => set("agentLocalRoot", e.target.value)}
+                  placeholder="C:\\Users\\you\\projects"
+                />
+                <div className="hint">Leave it empty to use your home folder. Every path the agent touches is resolved inside this folder – anything outside it is rejected.</div>
+              </div>
+              <div className="rounded-xl border border-warn/40 bg-warn/10 p-3 text-[12px] leading-relaxed text-warn">
+                The agent can create, edit and delete real files here. Point it at a folder you are happy to let it change, and keep using chat sandboxes for everything else.
+              </div>
+            </>
+          )}
+          <Row title="Save assistant code into the workspace" hint="Adds a “Save to workspace” action to every answer that contains code, filing it under the conversation title.">
+            <Toggle on={d.autoSaveFiles} onChange={(v) => set("autoSaveFiles", v)} />
+          </Row>
+          <Row title="Show the side workspace panel" hint="Opens the file tree, code editor, preview, terminal and publishing next to the conversation.">
+            <Toggle on={d.workspaceDock} onChange={(v) => set("workspaceDock", v)} />
+          </Row>
         </section>
 
         <section className="card space-y-3 p-5">

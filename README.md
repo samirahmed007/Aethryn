@@ -15,8 +15,9 @@ agentic workflows with skills and sub-agents, live provider health, and hard cos
 | **Routing** | Health-aware ordering, automatic circuit breaker, cost/latency/free strategies, per-request model pinning, chain fallbacks. |
 | **Long output** | Every upstream call gets an explicit, model-aware `max_tokens` budget. When a provider cuts a reply Aethryn **resumes it exactly where it stopped**, de-duplicates anything the model repeats, and never shows a half-finished answer. |
 | **Z.AI free tier** | `glm-4.7-flash`, `glm-4.5-flash`, `glm-4.6v-flash` — **$0 forever**, standard API + Coding Plan + Anthropic-compatible endpoints. |
-| **Agentic** | 26 skills with progressive disclosure, 6 sub-agents, 24 tools with permission tiers, plan → execute → verify loop, per-session workspaces. |
+| **Agentic** | 29 skills with progressive disclosure, 6 sub-agents, 24 tools with permission tiers, plan → execute → verify loop, per-session sandboxes, optional local-machine access. |
 | **Patches** | Changing an existing file is a **proposal**: the agent submits a diff, you see it, you approve it. Nothing is written before you say yes. |
+| **Workspace** | A side panel with the live file tree, a real code editor, a live preview, the agent's terminal and a publish button. Named projects in the *Workspace* page, chat sandboxes in the *Playground*, media collections in *Media Studio*. |
 | **MCP** | Ten built-in MCP servers with one-click enable/disable, plus any custom HTTP or stdio server. MCP tools work in the **Playground** as well as in Agent mode. |
 | **Media** | Image and video endpoints are **auto-configured** per provider adapter; the studio fetches the live model catalogue and lists what each provider can actually do. |
 | **Gateway** | OpenAI-compatible *and* Anthropic-compatible APIs, scoped API keys, RPM/daily quotas, semantic response cache, per-request cost headers. |
@@ -120,7 +121,7 @@ into a single round trip; serial tools run in sequence.
 tool allow-list and step budget. A sub-agent reuses the provider that already works for the parent
 turn, so it never burns a second provider's quota.
 
-**Skills (26)** use progressive disclosure, exactly like Claude Code's `SKILL.md` format: YAML
+**Skills (29)** use progressive disclosure, exactly like Claude Code's `SKILL.md` format: YAML
 frontmatter (`name`, `description`, `category`, `tools`) plus a Markdown body that is only injected
 when it matches the request. Drop your own skills in `workspace/skills/<id>/SKILL.md` and they are
 picked up automatically and ranked alongside the built-ins.
@@ -130,6 +131,90 @@ Git, Context7, DuckDuckGo Search, GitHub, Brave Search and Playwright — each s
 one click in *Settings → MCP servers*, no key needed for the free ones. Register any other HTTP or
 stdio server by hand. A connected server's tools are injected namespaced as
 `mcp__<server>__<tool>` and work in the **Playground** as well as in Agent mode.
+
+---
+
+## The side workspace
+
+The Playground has a panel down its right side that turns a conversation into a place you can
+work in. It is the same idea as the workspaces in the leading AI platforms, built on your own
+files.
+
+```
+┌─────────────────────────┬──────────────┬───────────────────────────┐
+│ conversation            │ FILES        │  Code · Preview ·         │
+│                         │  src/        │  Terminal · Publish       │
+│  ▸ write_file app.tsx   │  index.html  │                           │
+│  ▸ run_command npm test │  README.md   │  [code with line numbers] │
+│                         │              │  ───────────────────────  │
+│  “the tests are green”  │              │  [live preview]           │
+└─────────────────────────┴──────────────┴───────────────────────────┘
+```
+
+| Panel | What it does |
+|---|---|
+| **Files** | The live tree of the folder the agent is working in. New file, upload, delete, all reflected while the agent works. |
+| **Code** | A real editor — line numbers, syntax highlighting, editable, with an explicit **Save**. `Ctrl+S` saves too. |
+| **Preview** | Serves the folder over HTTP and shows the page in a sandboxed frame. A `<base>` element is injected so relative assets resolve. **Run the build** executes the project's own `npm run build`. |
+| **Terminal** | Every command the agent runs, with its output, streamed live. You can also type and run commands yourself in the same folder. |
+| **Publish** | Takes the project live: a self-contained HTML bundle that always works, or a real deploy through Vercel, Netlify, Surge or GitHub Pages. The panel tells you which tools are actually installed. |
+
+The panel resizes, collapses, and follows the conversation: in agent mode it shows the sandbox the
+agent is working in, and in a normal chat it shows the project the conversation's files were
+saved into.
+
+---
+
+## Three kinds of workspace
+
+```
+workspace/
+  projects/<name>/   a project you keep – source code, documents, assets
+  sessions/<id>/     the private sandbox one chat works in
+  media/<name>/      a Media Studio collection
+  skills/            your own SKILL.md files
+```
+
+A **project** is a named folder with real files. It outlives the conversation, it can be browsed,
+edited, previewed and published, and it is what *Workspace* lists.
+
+Files that used to sit loose in the workspace root are moved into an *Imported files* project the
+first time the new layout is used, so nothing is lost.
+
+### Saving the files a conversation produced
+
+In a normal chat the model's answer is Markdown with fenced code blocks. Aethryn reads those
+blocks, works out what each one should be called — the model's own `path=` when it gave one, and
+otherwise a sensible name for the kind of code — and shows you exactly what will be written
+before writing it.
+
+Files land in a project folder named after the conversation, so everything a chat produces stays
+together.
+
+### Patches are proposals, never writes
+
+Improving a file that already exists is a **proposal**. The agent calls `patch_file` with
+exact-match edits, a unified diff, or new content; Aethryn computes the diff and shows it to
+you; nothing is written until you press **Apply**. Exact edits fail loudly when the target text
+no longer matches rather than corrupting the file. A dependency-free LCS engine produces standard
+`diff -u` output.
+
+### Giving the agent your local machine
+
+The agent normally works inside its own sandbox and cannot touch anything else. Switch on
+**Settings → Workspace & local environment** and it works in a folder you choose on your
+computer instead — the freedom a local coding agent has, with the same permission tiers and the
+same approval gate for edits.
+
+Only that one folder is unlocked. Absolute paths inside it are fine; anything outside it is
+rejected. The setting is off by default and the interface says plainly that the agent can create,
+edit and delete real files there.
+
+### Media Studio collections
+
+Generated images and videos can be copied straight into a **collection** — a folder in the
+workspace — together with the prompt that made them, so an asset belongs to a project instead of
+floating in a library.
 
 ---
 
@@ -157,17 +242,12 @@ for more. Aethryn now handles this end to end:
 
 ## Per-session workspaces and reviewed patches
 
-Every Playground chat owns a workspace directory. The agent writes files, installs dependencies,
-runs builds and tests **inside that session's folder** — two conversations never share files.
+Every Playground chat owns a private sandbox. The agent writes files, installs dependencies,
+runs builds and tests **inside that folder** — two conversations never share files. The same
+files are live in the side panel while it works.
 
-Improving a file that already exists is a **proposal**, not a silent rewrite:
-
-- the agent calls `patch_file` with exact-match edits, a unified diff, or new content;
-- Aethryn computes the diff and shows it to you;
-- nothing is written until you press **Apply**; **Discard** throws it away.
-
-A built-in diff engine (LCS-based, dependency-free) produces standard `diff -u` output, and exact
-edits fail loudly when the target text no longer matches rather than corrupting the file.
+Improving a file that already exists is a **proposal**, not a silent rewrite: see
+[Patches are proposals](#patches-are-proposals-never-writes) above.
 
 ---
 

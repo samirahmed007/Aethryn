@@ -4,17 +4,19 @@ node_modules/
 .pnp.js
 
 # Next.js
-.next/
-out/
+/.next/
+/out/
 next-env.d.ts.timestamp
 
 # Production
-build/
-dist/
+/build/
+/dist/
 
-# Local data (PGlite embedded DB) and the agent workspace
-workspace/
-data/
+# Local data (PGlite embedded DB) and the agent workspace.
+# These are anchored to the repository root on purpose: an unanchored "workspace/" or
+# "build/" would also match src/app/api/workspace/ and silently drop real source files.
+/workspace/
+/data/
 
 # Environment
 .env
@@ -24,15 +26,12 @@ data/
 # Misc
 .DS_Store
 *.pem
-.vercel
+/.vercel
 *.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
 # Local reference images used only while designing the panel icons
-Sidebar-Collapses.png
-Sidebar-Expand.png
-
-.vercel
-.env*
+/Sidebar-Collapses.png
+/Sidebar-Expand.png

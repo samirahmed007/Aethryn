@@ -43,6 +43,18 @@ export type Settings = {
   thinkingMode: boolean;
   /** External MCP servers whose tools are exposed to the agent. */
   mcpServers: { id: string; name: string; transport: "http" | "stdio"; url?: string; command?: string; args?: string[]; env?: Record<string, string>; headers?: Record<string, string>; enabled: boolean; timeoutMs?: number }[];
+  /**
+   * Let the agent work on the real machine instead of inside the chat sandbox.
+   *
+   * Off by default. When on, `agentLocalRoot` is the only folder the agent can reach.
+   */
+  agentLocalAccess: boolean;
+  /** The folder the agent may use when local access is on. Empty means the home folder. */
+  agentLocalRoot: string;
+  /** Save the files an assistant produces into the workspace automatically. */
+  autoSaveFiles: boolean;
+  /** Show the side workspace panel with the file tree, code, preview, terminal and publish. */
+  workspaceDock: boolean;
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -76,6 +88,10 @@ export const DEFAULT_SETTINGS: Settings = {
   preferFreeModels: true,
   thinkingMode: false,
   mcpServers: [],
+  agentLocalAccess: false,
+  agentLocalRoot: "",
+  autoSaveFiles: true,
+  workspaceDock: true,
 };
 
 let seeded: Promise<void> | null = null;

@@ -1,14 +1,17 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, ArrowUpRight, Bot, Brain, Check, FolderOpen, GitCompare, Globe, Menu, Mic, MicOff, MessageSquarePlus, Paperclip, Pencil, Pin, Plus, Search as SearchIcon, SlidersHorizontal, Sparkles, Square, Trash2, X, Download, Languages, Code2, FileSearch, Rocket } from "lucide-react";
+import { ArrowDown, ArrowUp, ArrowUpRight, Bot, Brain, Check, FolderOpen, Files, GitCompare, Globe, Menu, Mic, MicOff, MessageSquarePlus, Paperclip, Pencil, Pin, Plus, Search as SearchIcon, SlidersHorizontal, Sparkles, Square, Trash2, X, Download, Languages, Code2, FileSearch, Rocket } from "lucide-react";
 import { SelectChevron } from "./icons";
 import { useApp } from "./AppData";
 import { ModelPicker } from "./ModelPicker";
 import { AttachmentChip, MessageView, mdToPlain, type Attachment, type Msg, type ToolCall } from "./PlaygroundParts";
 import { PatchApproval, SessionFilesPanel, type SessionPatch } from "./SessionFiles";
+import { WorkspaceDock, type DockRoot } from "./WorkspaceDock";
+import { SaveFilesModal } from "./SaveFiles";
 import { PanelToggle, SearchBox, Spinner, Toggle, cx, useDragResize, useToast } from "./ui";
 import { api, clientLog, downloadBlob, useLocalStorage } from "@/lib/client";
 import { processFile } from "@/lib/attach";
+import { describeFiles, extractFiles } from "@/lib/file-extract";
 import type { Chat } from "@/lib/types";
 
 const LANGS: [string, string][] = [["auto", "Auto-detect"], ["en-US", "English"], ["bn-BD", "বাংলা (Bengali)"], ["hi-IN", "हिन्दी (Hindi)"], ["ur-PK", "اردو (Urdu)"], ["ar-SA", "العربية (Arabic)"], ["es-ES", "Español"], ["fr-FR", "Français"], ["de-DE", "Deutsch"], ["pt-BR", "Português"], ["it-IT", "Italiano"], ["ru-RU", "Русский"], ["tr-TR", "Türkçe"], ["zh-CN", "中文"], ["ja-JP", "日本語"], ["ko-KR", "한국어"], ["id-ID", "Indonesia"], ["vi-VN", "Tiếng Việt"], ["th-TH", "ไทย"], ["ta-IN", "தமிழ்"], ["nl-NL", "Nederlands"]];
@@ -64,6 +67,12 @@ export function Playground() {
   const [renaming, setRenaming] = useState("");
   const [filesOpen, setFilesOpen] = useState(false);
   const [patchOpen, setPatchOpen] = useState<SessionPatch | null>(null);
+  const [dockOpen, setDockOpen] = useLocalStorage("aeth.dock.open", false);
+  const [dockWidth, setDockWidth] = useLocalStorage("aeth.dock.w", 520);
+  const [dockRoot, setDockRoot] = useState<DockRoot | null>(null);
+  const [savedProject, setSavedProject] = useState<{ id: string; name: string } | null>(null);
+  const [saveSheet, setSaveSheet] = useState<{ key: number; content: string; title: string } | null>(null);
+  const [savingFiles, setSavingFiles] = useState(false);
 
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
@@ -373,6 +382,88 @@ export function Playground() {
     if (files.length) { e.preventDefault(); addFiles(files.map((f, i) => (f.name && f.name !== "image.png" ? f : new File([f], `screenshot-${Date.now()}-${i}.${(f.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: f.type })))); }
   };
 
+  /* ---------- workspace ---------- */
+  // Keep track of the project this conversation's files live in, so the side panel shows the
+  // right folder and repeated saves land in the same place.
+  useEffect(() => {
+    if (!chatId) return;
+    let dead = false;
+    api<{ project: { id: string; name: string } | null }>(`/api/projects?session=${encodeURIComponent(chatId)}`, { quiet: true })
+      .then((r) => {
+        if (dead) return;
+        setSavedProject(r.project ?? null);
+      })
+      .catch(() => {});
+    return () => {
+      dead = true;
+    };
+  }, [chatId]);
+
+  /** Open the sheet that shows exactly which files will be written. */
+  const saveFilesToWorkspace = useCallback((content: string) => {
+    if (!extractFiles(content).length) {
+      toast("That answer does not contain any code blocks.", "info");
+      return;
+    }
+    setSaveSheet({
+      key: Date.now(),
+      content,
+      title: titleRef.current && titleRef.current !== "New chat" ? titleRef.current : "Untitled chat",
+    });
+  }, [toast]);
+
+  /** Write the reviewed files into the conversation's project folder. */
+  const doSaveFiles = useCallback(
+    async (folderName: string, files: { path: string; content: string }[]) => {
+      setSavingFiles(true);
+      try {
+        let project = savedProject;
+        if (!project) {
+          const r = await api<{ project: { id: string; name: string } }>("/api/projects", {
+            method: "POST",
+            json: {
+              action: "save-files",
+              title: folderName,
+              sessionId: chatIdRef.current,
+              description: `Files from the conversation “${folderName}”.`,
+              files,
+            },
+          });
+          project = r.project;
+        } else {
+          // The conversation already has a folder – the files go there.
+          for (const f of files) {
+            await api(`/api/projects/${project.id}`, { method: "POST", json: { action: "write", path: f.path, content: f.content }, quiet: true });
+          }
+        }
+        setSavedProject(project);
+        setSaveSheet(null);
+        setDockOpen(true);
+        setDockRoot({ kind: "project", id: project.id, name: project.name });
+        toast(`${files.length} file${files.length > 1 ? "s" : ""} saved to “${project.name}”`, "ok");
+      } catch (e) {
+        toast((e as Error).message, "err");
+      } finally {
+        setSavingFiles(false);
+      }
+    },
+    [savedProject, toast, setDockOpen],
+  );
+
+  // The panel follows the conversation: the agent's sandbox while it works, the saved project
+  // once the files have been filed away.
+  useEffect(() => {
+    const next = !chatId
+      ? null
+      : modes.agent
+        ? { kind: "session" as const, id: chatId, name: title || "Session sandbox" }
+        : savedProject
+          ? { kind: "project" as const, id: savedProject.id, name: savedProject.name }
+          : null;
+    const t = setTimeout(() => setDockRoot(next), 0);
+    return () => clearTimeout(t);
+  }, [chatId, modes.agent, savedProject, title]);
+
   const grouped = (() => {
     const g: Record<string, Chat[]> = {};
     const now = Date.now();
@@ -384,6 +475,7 @@ export function Playground() {
     return ["Pinned", "Today", "Yesterday", "Previous 7 days", "Previous 30 days", "Older"].filter((k) => g[k]).map((k) => [k, g[k]] as const);
   })();
   const startDrag = useDragResize({ axis: "x", min: 220, max: Math.min(760, typeof window !== "undefined" ? window.innerWidth * 0.6 : 600), value: histW, onChange: setHistW });
+  const startDockDrag = useDragResize({ axis: "x", min: 360, max: Math.min(980, typeof window !== "undefined" ? window.innerWidth * 0.62 : 700), value: dockWidth, onChange: setDockWidth, invert: true });
   const activeModes = [modes.thinking && "thinking", modes.web && "web", modes.agent && "agent"].filter(Boolean) as string[];
 
   const History = (
@@ -447,7 +539,8 @@ export function Playground() {
           <div className="hidden min-w-0 flex-1 truncate px-2 text-[13px] text-muted lg:block">{title !== "New chat" ? title : ""}</div>
           <div className="ml-auto flex items-center gap-1.5">
             {messages.length > 0 && <button className="btn btn-ghost btn-icon btn-sm hidden sm:inline-flex" title="Export chat as Markdown" onClick={() => downloadBlob(`${title.replace(/[^\w\- ]+/g, "")}.md`, `# ${title}\n\n` + messages.map((m) => `## ${m.role === "user" ? "You" : m.model?.model ?? "Assistant"}\n\n${m.content}`).join("\n\n---\n\n"), "text/markdown")}><Download size={15} /></button>}
-            <button className="btn btn-ghost btn-icon btn-sm" title="Session workspace – files produced in this chat" onClick={() => setFilesOpen(true)}><FolderOpen size={15} /></button>
+            <button className={cx("btn btn-ghost btn-icon btn-sm", dockOpen && "!bg-accent/15 !text-accent2")} title="Workspace – files, code, preview, terminal and publishing" onClick={() => setDockOpen(!dockOpen)}><FolderOpen size={15} /></button>
+            <button className="btn btn-ghost btn-icon btn-sm" title="Session workspace – files produced in this chat" onClick={() => setFilesOpen(true)}><Files size={15} /></button>
             <div className="relative">
               <button className={cx("btn btn-ghost btn-icon btn-sm", optOpen && "!bg-panel2")} title="Chat options" onClick={() => setOptOpen(!optOpen)}><SlidersHorizontal size={15} /></button>
               {optOpen && (<><div className="fixed inset-0 z-40" onClick={() => setOptOpen(false)} />
@@ -481,7 +574,7 @@ export function Playground() {
               </div>
             ) : (
               <div className="space-y-7 pt-4">
-                {messages.map((m, i) => <MessageView key={m.id} m={m} last={i === messages.length - 1} speaking={speakingId === m.id} onEdit={edit} onDelete={del} onResend={resend} onRegen={regen} onContinue={continueGen} onSpeak={speak} onFeedback={feedback} onRetry={retry} />)}
+                {messages.map((m, i) => <MessageView key={m.id} m={m} last={i === messages.length - 1} speaking={speakingId === m.id} onEdit={edit} onDelete={del} onResend={resend} onRegen={regen} onContinue={continueGen} onSpeak={speak} onFeedback={feedback} onRetry={retry} onSaveFiles={(c) => void saveFilesToWorkspace(c)} />)}
               </div>
             )}
           </div>
@@ -544,6 +637,60 @@ export function Playground() {
         </div>
         {drag && <div className="pointer-events-none absolute inset-3 z-30 grid place-items-center rounded-3xl bg-accent/10 text-[15px] font-semibold text-accent2 ring-2 ring-dashed ring-accent"><div className="flex items-center gap-2"><SearchIcon size={18} /> Drop files to attach</div></div>}
       </div>
+
+      {/* the side workspace panel */}
+      {dockOpen && (
+        <>
+          <div className="relative hidden flex-none md:block" style={{ width: dockWidth, maxWidth: "52vw", transition: "width .2s" }}>
+            <div className="h-full overflow-hidden" style={{ width: "100%" }}>
+              <WorkspaceDock
+                root={dockRoot}
+                open={dockOpen}
+                agentMode={modes.agent}
+                onClose={() => setDockOpen(false)}
+                onSaveFiles={() => {
+                  const last = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
+                  if (!last) return toast("There is nothing to save yet.", "info");
+                  void saveFilesToWorkspace(last.content);
+                }}
+                onToast={(m, k) => toast(m, k)}
+              />
+            </div>
+            <div onPointerDown={startDockDrag} className="group absolute -left-1 top-0 z-20 h-full w-2 cursor-col-resize">
+              <div className="mx-auto h-full w-px bg-line transition group-hover:w-[3px] group-hover:bg-accent/60" />
+            </div>
+          </div>
+          {/* the panel on small screens */}
+          <div className="fixed inset-0 z-[72] md:hidden">
+            <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => setDockOpen(false)} />
+            <div className="anim-up absolute inset-y-0 right-0 w-[min(560px,94vw)] overflow-hidden bg-bg2 shadow-2xl">
+              <WorkspaceDock
+                root={dockRoot}
+                open={dockOpen}
+                agentMode={modes.agent}
+                onClose={() => setDockOpen(false)}
+                onSaveFiles={() => {
+                  const last = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
+                  if (!last) return toast("There is nothing to save yet.", "info");
+                  void saveFilesToWorkspace(last.content);
+                }}
+                onToast={(m, k) => toast(m, k)}
+              />
+            </div>
+          </div>
+        </>
+      )}
+
+      {saveSheet && (
+        <SaveFilesModal
+          key={saveSheet.key}
+          content={saveSheet.content}
+          defaultTitle={saveSheet.title}
+          busy={savingFiles}
+          onClose={() => setSaveSheet(null)}
+          onSave={(t, f) => void doSaveFiles(t, f)}
+        />
+      )}
 
       <SessionFilesPanel sessionId={chatId} open={filesOpen} onClose={() => setFilesOpen(false)} onError={(m) => m && toast(m, "err")} />
       <PatchApproval

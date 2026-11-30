@@ -15,10 +15,10 @@ export const GET = wrap(async (req) => {
 });
 
 export const POST = wrap(async (req) => {
-  const b = (await req.json()) as { kind: "image" | "video"; model?: string; count?: number; parentId?: string; params: MediaParams };
+  const b = (await req.json()) as { kind: "image" | "video"; model?: string; count?: number; parentId?: string; collection?: string; params: MediaParams };
   if (!b.params?.prompt?.trim()) return bad("A prompt is required.");
   const st = await getSettings();
   const model = b.model || (b.kind === "image" ? st.defaultImageModel : st.defaultVideoModel) || "auto";
-  const ids = await createMediaJobs(b.kind, model, b.params, b.count ?? 1, b.parentId ?? "");
+  const ids = await createMediaJobs(b.kind, model, b.params, b.count ?? 1, b.parentId ?? "", String(b.collection ?? ""));
   return json({ ids });
 });

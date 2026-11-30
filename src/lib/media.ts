@@ -403,7 +403,13 @@ const extFor = (mime: string, kind: Kind) => {
 const g = globalThis as unknown as { __aethJobs?: Map<string, Promise<void>> };
 const jobs = (g.__aethJobs ??= new Map());
 
-export async function createMediaJobs(kind: Kind, requestedModel: string, params: MediaParams, count = 1, parentId = "") {
+/**
+ * Start one or more generation jobs.
+ *
+ * When a collection is given the finished file is also copied into that collection in the
+ * workspace, so generated media ends up next to the project it belongs to.
+ */
+export async function createMediaJobs(kind: Kind, requestedModel: string, params: MediaParams, count = 1, parentId = "", collection = "") {
   fs.mkdirSync(MEDIA_DIR, { recursive: true });
   const ids: string[] = [];
   for (let i = 0; i < Math.max(1, Math.min(count, 8)); i++) {
@@ -413,12 +419,12 @@ export async function createMediaJobs(kind: Kind, requestedModel: string, params
     const stored = { ...p, refImages: (p.refImages ?? []).map((r) => (r.startsWith("data:") ? "[attached]" : r)), endImage: p.endImage ? "[attached]" : undefined };
     await db.insert(mediaItems).values({ id, kind, status: "pending", prompt: params.prompt, requestedModel, params: stored, parentId });
     ids.push(id);
-    jobs.set(id, runJob(id, kind, requestedModel, p).finally(() => jobs.delete(id)));
+    jobs.set(id, runJob(id, kind, requestedModel, p, collection).finally(() => jobs.delete(id)));
   }
   return ids;
 }
 
-async function runJob(id: string, kind: Kind, requested: string, params: MediaParams) {
+async function runJob(id: string, kind: Kind, requested: string, params: MediaParams, collection = "") {
   const started = Date.now();
   const upd = (v: Partial<typeof mediaItems.$inferInsert>) => db.update(mediaItems).set(v).where(eq(mediaItems.id, id));
   const progress = (n: number) => void upd({ progress: n }).catch(() => {});
@@ -439,6 +445,27 @@ async function runJob(id: string, kind: Kind, requested: string, params: MediaPa
         const ext = extFor(out.mime, kind);
         const file = `${id}.${ext}`;
         fs.writeFileSync(path.join(MEDIA_DIR, file), out.data);
+        if (collection) {
+          // Keep a copy in the workspace collection so the asset belongs to a project.
+          try {
+            const { projectDir } = await import("./projects");
+            const { getProject } = await import("./projects");
+            const col = getProject(collection);
+            if (col) {
+              const dir = projectDir(col.id, "media");
+              fs.mkdirSync(dir, { recursive: true });
+              const safeName = `${String(params.prompt ?? "asset").slice(0, 40).replace(/[^\w\s-]+/g, "").trim().replace(/\s+/g, "-") || "asset"}.${ext}`;
+              fs.writeFileSync(path.join(dir, safeName), out.data);
+              fs.writeFileSync(path.join(dir, `${safeName}.prompt.txt`), `${params.prompt}
+
+model: ${t.modelId}
+provider: ${p.name}
+`);
+            }
+          } catch {
+            /* the copy is a convenience – the asset itself is already saved */
+          }
+        }
         await upd({ status: "done", progress: 100, file, mime: out.mime, model: t.modelId, provider: p.name, finishedAt: new Date() });
         await recordRequest({ endpoint: `studio/${kind}`, requestedModel: requested, provider: p.name, model: t.modelId, ok: true, latencyMs: Date.now() - started });
         return;

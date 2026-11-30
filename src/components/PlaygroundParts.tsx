@@ -1,6 +1,6 @@
 "use client";
 import { memo, useEffect, useState } from "react";
-import { Archive, Bot, Brain, Check, Copy, Download, FileText, Globe, ImageIcon, ListChecks, Pencil, RefreshCw, RotateCcw, Search, SquareTerminal, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, Wand2, X, CornerDownRight, Play, TriangleAlert, Sparkles, FilePen, FileDown } from "lucide-react";
+import { Archive, Bot, Brain, Check, Copy, Download, FileText, Globe, ImageIcon, ListChecks, Pencil, RefreshCw, RotateCcw, Search, SquareTerminal, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, Wand2, X, CornerDownRight, Play, TriangleAlert, Sparkles, FilePen, FileDown, Save } from "lucide-react";
 import { Disclosure, SelectChevron } from "./icons";
 import { Markdown, extractCodeBlocks, zipBlocks } from "./Markdown";
 import { Spinner, cx } from "./ui";
@@ -201,11 +201,13 @@ type Props = {
   onRegen: (id: string) => void;
   onContinue: () => void;
   onSpeak: (id: string, text: string) => void;
+  /** Saves the code in this answer into the workspace as a real project. */
+  onSaveFiles?: (content: string) => void;
   onFeedback: (id: string, v: "up" | "down") => void;
   onRetry: () => void;
 };
 
-function MessageViewBase({ m, last, speaking, onEdit, onDelete, onResend, onRegen, onContinue, onSpeak, onFeedback, onRetry }: Props) {
+function MessageViewBase({ m, last, speaking, onEdit, onDelete, onResend, onRegen, onContinue, onSpeak, onFeedback, onRetry, onSaveFiles }: Props) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(m.content);
   const [copied, setCopied] = useState("");
@@ -297,6 +299,7 @@ function MessageViewBase({ m, last, speaking, onEdit, onDelete, onResend, onRege
               <button className="row-hover flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12.5px]" onClick={() => { downloadBlob("response.md", shown, "text/markdown"); setMenu(false); }}><Download size={13} /> Download .md</button>
               <button className="row-hover flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12.5px]" onClick={() => { downloadBlob("response.txt", mdToPlain(shown)); setMenu(false); }}><Download size={13} /> Download .txt</button>
               {blocks.length > 0 && <button className="row-hover flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12.5px]" onClick={() => { zipBlocks(blocks); setMenu(false); }}><Archive size={13} /> All code ({blocks.length}) as ZIP</button>}
+              {blocks.length > 0 && onSaveFiles && <button className="row-hover flex w-full items-center gap-2 rounded-lg px-3 py-2 text-[12.5px]" onClick={() => { onSaveFiles(shown); setMenu(false); }}><Save size={13} /> Save to workspace</button>}
             </div></>)}
           </div>
           <Btn title={speaking ? "Stop reading" : "Read aloud"} active={speaking} onClick={() => onSpeak(m.id, shown)}>{speaking ? <VolumeX size={14} /> : <Volume2 size={14} />}</Btn>

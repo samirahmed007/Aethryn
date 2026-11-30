@@ -1,14 +1,14 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { WS_ROOT, runInRoot, currentRoot, safe, writeFile, readText, tree, mkdir, removePath, relOf } from "./workspace";
+import { WS_ROOT, runInRoot, runInRootKind, currentRoot, safe, writeFile, readText, tree, mkdir, removePath, relOf } from "./workspace";
+import { SESSIONS_DIR as SESSIONS_ROOT, isEphemeral } from "./roots";
 import { diffLines, applyEdits, applyUnifiedDiff, type Edit } from "./patch";
 
 /**
  * Per-chat-session workspaces.
  *
- * Every Playground conversation owns a directory under `<workspace>/_sessions/<sessionId>`.
+ * Every Playground conversation owns a directory under `<workspace>/sessions/<sessionId>`.
  * The agent runs inside that directory, so files it writes, commands it runs and projects it
  * builds belong to that conversation and cannot leak into another one.
  *
@@ -17,34 +17,16 @@ import { diffLines, applyEdits, applyUnifiedDiff, type Edit } from "./patch";
  * rather than forever – a local or self-hosted install keeps them for good.
  */
 
-export const SESSIONS_DIR = path.join(WS_ROOT, "_sessions");
+export const SESSIONS_DIR = SESSIONS_ROOT();
 
 /** The directory the session folders actually live in. */
-let sessionsBase: string | null = null;
-
 export function sessionsRoot(): string {
-  if (sessionsBase) return sessionsBase;
-  const candidates = [SESSIONS_DIR, path.join(os.tmpdir(), "aethryn-sessions")];
-  for (const dir of candidates) {
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-      // Prove it is writable – a read-only mount fails only on the first write.
-      const probe = path.join(dir, ".probe");
-      fs.writeFileSync(probe, "ok");
-      fs.rmSync(probe, { force: true });
-      sessionsBase = dir;
-      return dir;
-    } catch {
-      /* try the next candidate */
-    }
-  }
-  sessionsBase = SESSIONS_DIR;
-  return sessionsBase;
+  return SESSIONS_ROOT();
 }
 
 /** True when the session workspaces survive only for the lifetime of the process. */
 export function sessionsAreEphemeral(): boolean {
-  return !sessionsRoot().startsWith(WS_ROOT);
+  return isEphemeral();
 }
 
 /** Sanitise a session identifier so it can never escape the sessions directory. */
@@ -151,6 +133,14 @@ export type PendingPatch = {
   /** The resulting content, kept until the patch is applied. */
   next?: string;
   previous?: string;
+  /**
+   * Where the change belongs on disk.
+   *
+   * The agent may work in the chat sandbox or, when local access is switched on, in a folder
+   * on the machine. Keeping the absolute target means an approved patch always lands in the
+   * same place, even if the root changed in between.
+   */
+  abs?: string;
 };
 
 function patchFile(sessionId: string, id: string): string {
@@ -220,13 +210,18 @@ export function proposePatch(
     content?: string;
     kind?: PatchKind;
   },
+  opts: { root?: string; kind?: "session" | "local" } = {},
 ): ProposeResult {
   const rel = String(input.path ?? "").replace(/^[/\\]+/, "");
   if (!rel) throw new Error("A file path is required.");
 
-  // Everything below runs inside the session workspace so every relative path resolves
-  // against the session directory rather than the shared workspace.
-  return inSession(sessionId, () => {
+  // Everything below runs inside the folder the agent is working in – the chat sandbox by
+  // default, or the machine's own folder when local access is switched on.
+  const inRoot = opts.root
+    ? <T,>(fn: () => T) => runInRootKind(opts.root!, opts.kind ?? "local", fn)
+    : <T,>(fn: () => T) => inSession(sessionId, fn);
+
+  return inRoot(() => {
     const abs = safe(rel);
 
     let previous = "";
@@ -278,6 +273,7 @@ export function proposePatch(
       status: "pending",
       next,
       previous,
+      abs,
     };
     savePatch(patch);
     return { patch, preview: next };
@@ -308,10 +304,12 @@ export function applyPatch(sessionId: string, id: string): { ok: boolean; path: 
   return inSession(sessionId, () => {
     try {
       if (p.kind === "delete") {
-        const abs = safe(p.path);
-        if (fs.existsSync(abs)) removePath(p.path);
+        const abs = p.abs ?? safe(p.path);
+        if (fs.existsSync(abs)) fs.rmSync(abs, { force: true, recursive: true });
       } else {
-        writeFile(p.path, p.next ?? "");
+        const abs = p.abs ?? safe(p.path);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, p.next ?? "");
       }
       setPatchStatus(sessionId, id, "applied");
       return { ok: true, path: p.path, message: `${p.title} applied.` };

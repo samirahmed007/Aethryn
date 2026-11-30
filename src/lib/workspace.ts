@@ -3,8 +3,9 @@ import path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { AsyncLocalStorage } from "node:async_hooks";
 import JSZip from "jszip";
+import { WS_ROOT } from "./roots";
 
-export const WS_ROOT = path.resolve(process.env.AETHRYN_WORKSPACE || path.join(/* turbopackIgnore: true */ process.cwd(), "workspace"));
+export { WS_ROOT };
 
 /**
  * The root every tool resolves against for the duration of the current async context.
@@ -12,17 +13,32 @@ export const WS_ROOT = path.resolve(process.env.AETHRYN_WORKSPACE || path.join(/
  * A chat session gets its own workspace directory so two chats never share files. The root is
  * carried in an AsyncLocalStorage so the whole tool layer keeps the same call signatures –
  * the agent simply runs inside `runInRoot()` and every relative path becomes session-scoped.
+ *
+ * The kind matters because a local-environment root allows absolute paths inside it, while a
+ * sandboxed session root only ever resolves relative paths.
  */
-const rootStore = new AsyncLocalStorage<string>();
+export type RootKind = "session" | "project" | "local" | "workspace";
+type RootScope = { root: string; kind: RootKind };
+const rootStore = new AsyncLocalStorage<RootScope>();
 
 /** Run `fn` with every workspace operation rooted at `root`. */
 export function runInRoot<T>(root: string, fn: () => T): T {
-  return rootStore.run(root, fn);
+  return rootStore.run({ root, kind: "session" }, fn);
+}
+
+/** Run `fn` with every workspace operation rooted at `root` and tagged with a kind. */
+export function runInRootKind<T>(root: string, kind: RootKind, fn: () => T): T {
+  return rootStore.run({ root, kind }, fn);
 }
 
 /** The root in effect for the current async context. */
 export function currentRoot(): string {
-  return rootStore.getStore() ?? WS_ROOT;
+  return rootStore.getStore()?.root ?? WS_ROOT;
+}
+
+/** The kind of the root in effect for the current async context. */
+export function currentRootKind(): RootKind {
+  return rootStore.getStore()?.kind ?? "workspace";
 }
 
 export function ensureRoot(root = currentRoot()) {
@@ -33,11 +49,17 @@ export function ensureRoot(root = currentRoot()) {
 export function safe(rel: string): string {
   const root = currentRoot();
   ensureRoot(root);
-  const abs = path.resolve(root, (rel ?? "").replace(/^[/\\]+/, ""));
+  const raw = String(rel ?? "").trim();
+  // Absolute paths are accepted when they point inside the root – this is what makes the
+  // agent's local-environment mode usable, because a real path on the machine is absolute.
+  const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(root, raw.replace(/^[/\\]+/, ""));
   if (abs !== root && !abs.startsWith(root + path.sep)) throw new Error(`Path '${rel}' escapes the workspace.`);
   return abs;
 }
-export const relOf = (abs: string) => path.relative(currentRoot(), abs).split(path.sep).join("/");
+export const relOf = (abs: string) => {
+  const rel = path.relative(currentRoot(), abs);
+  return (rel || path.basename(abs)).split(path.sep).join("/");
+};
 
 export type TreeNode = { name: string; path: string; type: "dir" | "file"; size?: number; mtime?: number; children?: TreeNode[] };
 const SKIP = new Set(["node_modules", ".git", "__pycache__", ".venv", ".next", "venv", ".cache"]);

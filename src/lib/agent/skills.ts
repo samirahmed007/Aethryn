@@ -446,6 +446,72 @@ Skills are the agent's reusable know-how. A good skill is short, specific and te
 - Frontmatter \`allowed-tools\` should be the minimum set that still lets the skill finish its job.`,
     ["read_file", "write_file", "edit_file", "web_search"],
   ),
+  B(
+    "workspace-project",
+    "Organise work into a named project folder with real files, keeping a conversation's output together and usable later.",
+    "workspace",
+    `# Workspace projects
+Aethryn keeps two kinds of folder. The **chat sandbox** is the agent's private working area for one conversation. A **project** is a named, permanent folder that survives the conversation and that the user can browse, edit, preview and publish from the side panel.
+
+## When to use this
+- The task is "make me a website / dashboard / script / report" – the result should be reusable afterwards.
+- The user asks to keep the work, file it, or turn it into a project.
+
+## How to work
+1. Put everything under a **single top-level folder** with a clear name (\`bakery-site/\`, \`api/\`). Do not scatter files across the sandbox root.
+2. Lead with an \`index.html\` (or \`README.md\`) so the preview panel and the file browser have an obvious entry point.
+3. Keep the tree shallow: \`src/\`, \`assets/\`, \`README.md\`.
+4. Name files for what they are (\`hero.css\`, not \`style2.css\`). Never leave \`temp\`, \`new\` or \`final_v2\` names.
+5. A \`README.md\` at the root is not optional for anything that runs – say how to start it, what it needs and what you verified.
+6. When you change a file that already exists, use \`patch_file\` so the user sees the diff and approves it.
+
+## When you are done
+- Give the exact tree (\`find . -type f | sort\`) and the command that reproduces the result.
+- Deliver the important files with \`deliver_file\`, and package the rest with \`create_archive\`.
+- Say which files the user can now open, preview and publish from the side panel.`,
+    ["read_file", "write_file", "edit_file", "patch_file", "list_files", "create_archive", "deliver_file"],
+  ),
+  B(
+    "preview-and-publish",
+    "Take a page or app from source to something that runs, previews live and can be published to a live URL.",
+    "workspace",
+    `# Preview and publish
+The side panel has four places a project can be seen: **Code**, **Preview**, **Terminal** and **Publish**. Use them deliberately.
+
+## When to use this
+- The user asked for a page, a site, a document or an app they can open.
+- The work is finished but nobody has seen it run yet.
+
+## How to work
+1. **Make it runnable first.** A page that only works in your head is not finished. For a static page, a single \`index.html\` with relative \`href\`/\`src\` and no absolute paths is enough.
+2. **Build before you claim it works.** If there is a \`package.json\`, run \`npm run build\`. Fix every error; a failing build means the preview is showing nothing.
+3. **Preview locally.** The panel serves the folder over HTTP, so relative asset paths must resolve. Confirm the built entry (\`index.html\`, \`dist/index.html\`, \`build/index.html\`) exists and the preview is not blocked by a layout bug.
+4. **Self-contained output.** For anything you want to hand over, inline the CSS and JS into one \`index.html\`. It then opens from disk with no server and no build step.
+5. **Publish honestly.** Deploying needs a CLI that is installed and signed in on the machine. If it is not available, say so plainly and hand over the self-contained file instead of pretending it went live.
+6. **Report the address.** Give the exact URL, and how to reproduce it (\`npm run build && npx serve dist\`).`,
+    ["read_file", "write_file", "edit_file", "run_command", "list_files", "create_archive", "deliver_file"],
+  ),
+  B(
+    "local-folder-work",
+    "Work on a real folder on the user's own machine when local environment access is switched on.",
+    "workspace",
+    `# Working on the local machine
+When the user switches on **local environment access**, the agent's working directory is a folder on their machine instead of the chat sandbox. The paths are real.
+
+## When to use this
+- The user points at code that already exists on their computer.
+- They ask you to change, inspect or run something in their own project.
+
+## Rules that do not change
+1. **Look before you write.** List the folder (\`list_files\`) and read the file (\`read_file\`) before changing anything. Guessing at a codebase is how files get destroyed.
+2. **Never delete or overwrite something you did not create.** If a change would replace existing content, propose it with \`patch_file\` and let the user approve the diff. \`write_file\` is for new files.
+3. **Respect the project's conventions.** Read \`package.json\`, \`README.md\`, \`tsconfig.json\`, a linter config and the existing style before you write a line. Match the style that is already there.
+4. **Run the project's own checks** (\`npm test\`, \`npm run lint\`, \`npm run build\`) instead of inventing a way to verify.
+5. **Install nothing without a reason.** Prefer what the project already declares. If you must add a dependency, say which one and why.
+6. **Absolute paths are allowed** here, but only inside the folder the user opened. Anything outside is rejected – if the task needs it, ask.
+7. **Leave the tree clean.** No \`debug.log\`, \`test2.js\` or commented-out experiments in the folder when you finish.`,
+    ["read_file", "write_file", "edit_file", "patch_file", "list_files", "grep_files", "run_command"],
+  ),
 ];
 
 /* ------------------------------------------------------------------ */

@@ -13,6 +13,7 @@ import { rankSkills, type Skill } from "./agent/skills";
 import { webSearch, fetchUrl } from "./search";
 import { estimateCost } from "./pricing";
 import { looksTruncated } from "./output";
+import { localAccess } from "./local-env";
 import { listMcpTools, callTool, ensureConnected, type McpServerConfig } from "./mcp";
 
 export type Attachment = { name: string; type: string; size: number; kind: "image" | "text" | "archive" | "file"; dataUrl?: string; text?: string; workspacePath?: string };
@@ -179,13 +180,28 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
     }
   }
 
+  // The agent may be pointed at a folder on the real machine instead of the chat sandbox.
+  // This is opt-in in Settings and only ever unlocks a single directory.
+  const local = localAccess(st);
+  const localRoot = local.enabled ? local.root : undefined;
+  const workRoot = localRoot ?? sessionRoot;
+  const workKind: "local" | "session" = localRoot ? "local" : "session";
+
   if (agent) {
-    const a = await agentSystemPrompt(st, sessionRoot);
+    const a = await agentSystemPrompt(st, workRoot);
     skills = a.skills;
     sysParts.push(a.prompt);
     allowed = allowedTools({ shellEnabled: st.shellEnabled, networkEnabled: st.networkEnabled });
     if (!st.subAgentsEnabled) allowed.delete("spawn_agent");
-    if (sessionRoot) {
+    if (localRoot) {
+      sysParts.push(
+        `# Local environment\nYou are working directly in a folder on this machine.\n${localRoot}\n` +
+          `- Paths are resolved inside that folder; absolute paths outside it are rejected.\n` +
+          `- Save files with write_file (paths relative to that folder) and improve existing ones with patch_file, which the user approves before anything changes.\n` +
+          `- Run installs, builds and tests with run_command – the working directory is that folder.\n` +
+          `- Be careful: this is real. Never delete or overwrite something you did not create in this session.`,
+      );
+    } else if (sessionRoot) {
       sysParts.push(
         `# Session workspace\nYou are working in a private workspace that belongs to this conversation only.\n${sessionRoot}\n` +
           `- Save every file you create here with write_file (paths are relative to that folder).\n` +
@@ -594,7 +610,8 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           inspect,
           searchConversation,
           todos,
-          root: sessionRoot,
+          root: workRoot,
+          rootKind: workKind,
           sessionId: req.sessionId,
         };
         const list = nativeCalls.length

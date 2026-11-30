@@ -68,6 +68,9 @@ export function Studio() {
   const [camera, setCamera] = useState("");
   const [duration, setDuration] = useState(5);
   const [resolution, setResolution] = useState("720p");
+  const [collections, setCollections] = useState<{ id: string; name: string; files: number }[]>([]);
+  const [collection, setCollection] = useLocalStorage("aeth.st.collection", "");
+  const [colName, setColName] = useState("");
   const [audio, setAudio] = useState(true);
   const [quality, setQuality] = useState("auto");
   const [steps, setSteps] = useState("");
@@ -152,6 +155,32 @@ export function Studio() {
     setEnhancing(false);
   };
 
+  const loadCollections = useCallback(async () => {
+    try {
+      const r = await api<{ projects: { id: string; name: string; files: number }[] }>("/api/projects?kind=media", { quiet: true });
+      setCollections(r.projects ?? []);
+    } catch {
+      /* the studio works without collections */
+    }
+  }, []);
+  useEffect(() => {
+    const t = setTimeout(() => void loadCollections(), 0);
+    return () => clearTimeout(t);
+  }, [loadCollections]);
+
+  const createCollection = async (name: string) => {
+    if (!name.trim()) return;
+    try {
+      const r = await api<{ project: { id: string; name: string } }>("/api/projects", { method: "POST", json: { action: "create", name: name.trim(), kind: "media" } });
+      await loadCollections();
+      setCollection(r.project.id);
+      setColName("");
+      toast(`Collection “${r.project.name}” created`, "ok");
+    } catch (e) {
+      toast((e as Error).message, "err");
+    }
+  };
+
   const submit = async (override?: { prompt: string; params: Params; parentId?: string; refs?: string[]; end?: string; model?: string; count?: number }) => {
     const p = override?.prompt ?? prompt.trim();
     if (!p) return toast("Write a prompt first", "info");
@@ -174,7 +203,7 @@ export function Studio() {
         negative: negative || undefined, aspect, seed: seed ? Number(seed) : undefined,
         ...(kind === "video" ? { duration, resolution, audio } : { quality: quality === "auto" ? undefined : quality, steps: steps ? Number(steps) : undefined, guidance: guidance ? Number(guidance) : undefined }),
       };
-      await api("/api/media", { json: { kind, model: override?.model ?? model, count: override?.count ?? (kind === "image" ? count : 1), parentId, params: { ...base, prompt: full, refImages: startRefs, endImage: override?.end ?? (endFrame || undefined) } } });
+      await api("/api/media", { json: { kind, model: override?.model ?? model, count: override?.count ?? (kind === "image" ? count : 1), parentId, collection: override ? "" : collection, params: { ...base, prompt: full, refImages: startRefs, endImage: override?.end ?? (endFrame || undefined) } } });
       toast(kind === "image" ? "Generating…" : "Video job started – it keeps running in the background");
       setMView("library");
       await load();
@@ -309,6 +338,19 @@ export function Studio() {
         )}
       </div>
       <div className="p-4 pt-2">
+        <div className="mb-2.5">
+          <label className="label">Save into collection</label>
+          <div className="flex gap-1.5">
+            <select className="input flex-1" value={collection} onChange={(e) => setCollection(e.target.value)}>
+              <option value="">Just the library</option>
+              {collections.map((c) => (
+                <option key={c.id} value={c.id}>{c.name}{c.files ? ` (${c.files})` : ""}</option>
+              ))}
+            </select>
+            <button className="btn btn-icon" title="New collection" onClick={() => setColName(window.prompt("Name for the new collection") ?? "")}><Plus size={14} /></button>
+          </div>
+          {collection && <div className="hint">Every generated file is copied into that folder in the workspace, next to the prompt that made it.</div>}
+        </div>
         <button className="btn btn-primary !h-11 w-full !text-[14px]" disabled={busy || noModels} onClick={() => submit()}>{busy ? <Spinner /> : kind === "video" && vmode === "extend" ? <FastForward size={16} /> : <Wand2 size={16} />}{kind === "video" ? (vmode === "extend" ? "Extend video" : "Generate video") : `Generate ${count > 1 ? count + " images" : "image"}`}</button>
         <div className="mt-1.5 text-center text-[10.5px] text-faint">Auto-fallback across enabled {kind} models · Ctrl/⌘+Enter</div>
       </div>
