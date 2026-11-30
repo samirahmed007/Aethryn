@@ -36,7 +36,11 @@ export const GET = wrap(async (_req, params: { path?: string[] }) => {
   const contentType = mimeFor(rel);
 
   if (contentType === "text/html") {
-    const base = `/api/preview/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/`;
+    // The base element has to point at the folder the page lives in, not at the root of the
+    // project. Otherwise a stylesheet referenced as "style.css" is looked up one level too
+    // high and the page renders unstyled.
+    const folder = rel.includes("/") ? rel.slice(0, rel.lastIndexOf("/")) : "";
+    const base = `/api/preview/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/${folder ? folder.split("/").map(encodeURIComponent).join("/") + "/" : ""}`;
     const html = buf.toString("utf8").replace(/<head>/i, `<head><base href="${base}">`);
     return new Response(html, {
       headers: {

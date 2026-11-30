@@ -44,6 +44,14 @@ export type Settings = {
   /** External MCP servers whose tools are exposed to the agent. */
   mcpServers: { id: string; name: string; transport: "http" | "stdio"; url?: string; command?: string; args?: string[]; env?: Record<string, string>; headers?: Record<string, string>; enabled: boolean; timeoutMs?: number }[];
   /**
+   * The last known tool list of every MCP server.
+   *
+   * It keeps the tool belt stable between turns on a deployment where every request is a
+   * fresh instance, and it lets the interface show what a server offers even while it is
+   * unreachable.
+   */
+  mcpToolCache?: Record<string, { tools: { name: string; description: string; inputSchema: Record<string, unknown> }[]; at: number }>;
+  /**
    * Let the agent work on the real machine instead of inside the chat sandbox.
    *
    * Off by default. When on, `agentLocalRoot` is the only folder the agent can reach.
@@ -88,6 +96,7 @@ export const DEFAULT_SETTINGS: Settings = {
   preferFreeModels: true,
   thinkingMode: false,
   mcpServers: [],
+  mcpToolCache: {},
   agentLocalAccess: false,
   agentLocalRoot: "",
   autoSaveFiles: true,

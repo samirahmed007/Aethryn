@@ -7,6 +7,7 @@ import {
 import { CodeViewer, type CodeFile } from "./CodeViewer";
 import { Empty, PanelToggle, Spinner, Toggle, cx, useToast } from "./ui";
 import { api, copyText, useLocalStorage } from "@/lib/client";
+import { findEntry } from "@/lib/entry";
 
 /**
  * The side workspace panel.
@@ -55,6 +56,8 @@ export function WorkspaceDock({
   const [split, setSplit] = useLocalStorage("aeth.dock.split", true);
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [openDirs, setOpenDirs] = useState<Set<string>>(new Set());
+  /** Folders the user closed by hand – they stay closed when the tree is refreshed. */
+  const closedDirs = useRef<Set<string>>(new Set());
   const [file, setFile] = useState<CodeFile | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -104,6 +107,21 @@ export function WorkspaceDock({
     }, 0);
     return () => clearTimeout(t);
   }, [loadTree]);
+
+  // Every folder is open unless the user closed it. A file tree that is folded shut looks
+  // empty, and the point of the panel is to show what is happening to the project.
+  useEffect(() => {
+    const dirs = new Set<string>();
+    const walk = (nodes: TreeNode[]) => {
+      for (const n of nodes) {
+        if (n.type !== "dir") continue;
+        if (!closedDirs.current.has(n.path)) dirs.add(n.path);
+        walk(n.children ?? []);
+      }
+    };
+    walk(tree);
+    setOpenDirs(dirs);
+  }, [tree]);
 
   // Keep the tree fresh while the agent is working.
   useEffect(() => {
@@ -220,7 +238,21 @@ export function WorkspaceDock({
         <div
           className={cx("group flex cursor-pointer items-center gap-1.5 rounded-lg py-1 pr-1 text-[12px]", file?.path === n.path ? "bg-accent/12 text-accent2" : "hover:bg-panel2")}
           style={{ paddingLeft: 8 + depth * 13 }}
-          onClick={() => (n.type === "dir" ? setOpenDirs((s) => { const x = new Set(s); if (x.has(n.path)) x.delete(n.path); else x.add(n.path); return x; }) : void readFile(n.path))}
+          onClick={() =>
+            n.type === "dir"
+              ? setOpenDirs((s) => {
+                  const x = new Set(s);
+                  if (x.has(n.path)) {
+                    x.delete(n.path);
+                    closedDirs.current.add(n.path);
+                  } else {
+                    x.add(n.path);
+                    closedDirs.current.delete(n.path);
+                  }
+                  return x;
+                })
+              : void readFile(n.path)
+          }
         >
           {n.type === "dir" ? <Folder size={13} className="flex-none text-warn" /> : <FileIcon size={13} className="flex-none text-faint" />}
           <span className="min-w-0 flex-1 truncate">{n.name}</span>
@@ -430,11 +462,7 @@ function flatten(nodes: TreeNode[], out: TreeNode[] = []): TreeNode[] {
   return out;
 }
 
-function findEntry(paths: string[]): string {
-  const candidates = ["index.html", "dist/index.html", "build/index.html", "out/index.html", "public/index.html"];
-  for (const c of candidates) if (paths.includes(c)) return c;
-  return paths.find((p) => p.endsWith(".html")) ?? "";
-}
+
 
 /* -------------------------------------------------------------------------- */
 /*                                 terminal                                     */

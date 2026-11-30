@@ -16,9 +16,10 @@ agentic workflows with skills and sub-agents, live provider health, and hard cos
 | **Long output** | Every upstream call gets an explicit, model-aware `max_tokens` budget. When a provider cuts a reply Aethryn **resumes it exactly where it stopped**, de-duplicates anything the model repeats, and never shows a half-finished answer. |
 | **Z.AI free tier** | `glm-4.7-flash`, `glm-4.5-flash`, `glm-4.6v-flash` — **$0 forever**, standard API + Coding Plan + Anthropic-compatible endpoints. |
 | **Agentic** | 29 skills with progressive disclosure, 6 sub-agents, 24 tools with permission tiers, plan → execute → verify loop, per-session sandboxes, optional local-machine access. |
+| **Long tasks** | The goal, the plan, the todo list and the full tool transcript live on the server, so *Continue* resumes the work instead of restarting it. The context window is condensed automatically before the model can run out of it. |
 | **Patches** | Changing an existing file is a **proposal**: the agent submits a diff, you see it, you approve it. Nothing is written before you say yes. |
 | **Workspace** | A side panel with the live file tree, a real code editor, a live preview, the agent's terminal and a publish button. Named projects in the *Workspace* page, chat sandboxes in the *Playground*, media collections in *Media Studio*. Files live on disk when you self-host and in the database when you deploy to a serverless platform — so they survive there too. |
-| **MCP** | Ten built-in MCP servers with one-click enable/disable, plus any custom HTTP or stdio server. MCP tools work in the **Playground** as well as in Agent mode. |
+| **MCP** | Eleven built-in MCP servers with one-click enable/disable, plus any custom HTTP or stdio server. Every server can be **tested** with one click, and MCP tools work in the **Playground** as well as in Agent mode. |
 | **Media** | Image and video endpoints are **auto-configured** per provider adapter; the studio fetches the live model catalogue and lists what each provider can actually do. |
 | **Gateway** | OpenAI-compatible *and* Anthropic-compatible APIs, scoped API keys, RPM/daily quotas, semantic response cache, per-request cost headers. |
 | **Observability** | Live provider health, EMA latency, success rates, trip logs, cost & token analytics, per-key usage. |
@@ -126,11 +127,68 @@ frontmatter (`name`, `description`, `category`, `tools`) plus a Markdown body th
 when it matches the request. Drop your own skills in `workspace/skills/<id>/SKILL.md` and they are
 picked up automatically and ranked alongside the built-ins.
 
-**MCP:** ten servers are built in — Sequential Thinking, Filesystem, Memory, Everything (reference),
-Git, Context7, DuckDuckGo Search, GitHub, Brave Search and Playwright — each switched on or off with
-one click in *Settings → MCP servers*, no key needed for the free ones. Register any other HTTP or
-stdio server by hand. A connected server's tools are injected namespaced as
-`mcp__<server>__<tool>` and work in the **Playground** as well as in Agent mode.
+**MCP:** eleven servers are built in — Sequential Thinking, Filesystem, Memory, Everything
+(reference), Git, Context7, DuckDuckGo Search, GitHub, Brave Search, Playwright and DeepWiki —
+each switched on or off with one click in *Settings → MCP servers*, no key needed for the free
+ones. Register any other HTTP or stdio server by hand. A connected server's tools are injected
+namespaced as `mcp__<server>__<tool>` and work in the **Playground** as well as in Agent mode.
+
+A server is checked with **Test**: Aethryn connects, times the handshake and lists the tools the
+server really offers. The tool list of a server that is currently unreachable is kept, so a
+serverless host (where a connection cannot be held open between requests) still offers the agent
+the same tools it offered the last time.
+
+The HTTP transport speaks the full streamable-HTTP handshake: it sends `initialize`, forwards the
+session id the server hands back, confirms with `notifications/initialized`, reads the answer out
+of an SSE stream when the server answers with one, and reconnects by itself when the server went
+to sleep between two requests.
+
+---
+
+## The memory of a long task
+
+A long job does not fit in one request. When the answer is cut off, the tab is closed or the
+request times out, the work has to continue where it stopped — not from the top.
+
+Aethryn keeps that memory **on the server**, next to the workspace:
+
+| Memory | What it holds |
+| --- | --- |
+| `goal` | the single objective the agent set for itself (`set_goal`) |
+| `plan` | the visible checklist the user watches (`update_plan`) |
+| `todos` | the structured sub-task list with statuses and notes (`todo`) |
+| `transcript` | every message of the conversation, including the tool calls and their results |
+| `projectId` | the project the conversation's files live in |
+| counters | steps, compactions and continuations |
+
+Because the transcript is kept server-side, the model knows **which files it already wrote and
+which commands it already ran**. Pressing *Continue* resumes the task instead of restarting it,
+and no work is ever written twice.
+
+The conversation's **revision** (`epoch`) is what keeps this honest. Editing or regenerating a
+turn changes the revision, and the memory of the old revision is dropped — a new request starts
+from a clean slate, on purpose.
+
+### One workspace, never two copies
+
+A conversation works in exactly one folder: the chat sandbox, or the project it has been bound
+to. *Save files* **moves** the sandbox into the project instead of copying it, so there is never a
+second, older copy of the same work. From then on the agent works inside the project, and the
+panel on the right shows the project's files.
+
+### The context window takes care of itself
+
+The engine estimates the size of the conversation — tool calls included — and **condenses it
+before** the model rejects it:
+
+* proactively, at 80 % of the context window (a conservative 32 k tokens when the catalogue does
+  not know the real limit);
+* reactively, when a provider answers that the request is too long.
+
+The summary keeps what a continuation needs: the task and its acceptance criteria, every file
+path that was created or changed, every command and its outcome, the plan, the state of every
+sub-task and exactly what is left to do. File contents are dropped — they are in the workspace.
+The user sees a **Context compacted** marker with the size before and after.
 
 ---
 

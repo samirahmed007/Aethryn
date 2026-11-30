@@ -119,6 +119,12 @@ export const TOOL_DEFS: ToolDef[] = [
     ["what"],
   ),
   fn(
+    "set_goal",
+    "State the single objective of this task in one sentence. The goal is pinned to the conversation, survives context compaction and is shown to the user, so a long task keeps its direction even after the context is condensed. Call it once, as soon as you understand what is being asked.",
+    { text: S },
+    ["text"],
+  ),
+  fn(
     "todo",
     "Maintain a structured checklist of sub-tasks. Equivalent to update_plan but designed for long-running work where each todo carries its own status and notes.",
     { action: { type: "string", enum: ["add", "update", "list", "clear"] }, id: N, text: S, status: { type: "string", enum: ["pending", "in_progress", "done", "blocked"] }, notes: S },
@@ -160,6 +166,7 @@ const META: Record<string, Omit<ToolMeta, "name" | "description">> = {
   evaluate: { tier: "safe", category: "plan", parallel: false, label: "Evaluate" },
   read_context: { tier: "safe", category: "plan", parallel: true, label: "Context" },
   todo: { tier: "safe", category: "plan", parallel: false, label: "Todo" },
+  set_goal: { tier: "safe", category: "plan", parallel: false, label: "Goal" },
   search_history: { tier: "safe", category: "plan", parallel: true, label: "Search history" },
 };
 

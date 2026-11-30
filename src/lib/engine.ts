@@ -15,6 +15,7 @@ import { estimateCost } from "./pricing";
 import { looksTruncated } from "./output";
 import { localAccess } from "./local-env";
 import { listMcpTools, callTool, ensureConnected, type McpServerConfig } from "./mcp";
+import { loadAgentSession, saveAgentSession, mergeTranscript, type AgentMessage, type AgentPlan, type AgentTodo } from "./agent-session";
 
 export type Attachment = { name: string; type: string; size: number; kind: "image" | "text" | "archive" | "file"; dataUrl?: string; text?: string; workspacePath?: string };
 export type ClientMsg = { role: "user" | "assistant"; content: string; attachments?: Attachment[] };
@@ -25,10 +26,29 @@ export type ChatReq = {
   options?: { temperature?: number; systemPrompt?: string; maxSteps?: number; language?: string };
   /** The chat session id – every file the agent writes lives in this session's own workspace. */
   sessionId?: string;
+  /**
+   * The revision of the conversation.
+   *
+   * It changes when the user edits or regenerates a turn. The agent's memory is only valid for
+   * the revision it was built for, so a changed revision starts a clean transcript instead of
+   * continuing from something that no longer exists.
+   */
+  epoch?: number;
+  /**
+   * Continue the task that is already running.
+   *
+   * The client sets this when the user presses *Continue* after a cut-off answer. The agent
+   * then resumes from its own memory – the plan, the todo list and everything it already did –
+   * instead of beginning a new task.
+   */
+  resume?: boolean;
 };
 
 type OAMsg = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string };
 type Ev = Record<string, unknown>;
+
+/** A newline, kept in one place so the prompts stay readable. */
+const NL = "\n";
 
 const BASE_PROMPT = `You are a world-class AI assistant inside Aethryn. Be accurate, thorough and direct. Always produce COMPLETE outputs – never truncate, never write "rest of code here" or placeholders; if the answer is very long, keep going until it is finished.
 Formatting: use GitHub-flavoured Markdown. Put all code in fenced blocks with a language tag. When delivering files, give each its own fenced block and add the intended path in the fence info string, e.g. \`\`\`python path=src/app.py. For diagrams use \`\`\`mermaid. For web previews use complete self-contained \`\`\`html blocks.`;
@@ -50,13 +70,35 @@ function toOA(msgs: ClientMsg[]): OAMsg[] {
 }
 
 const msgChars = (m: OAMsg) => (typeof m.content === "string" ? m.content.length : JSON.stringify(m.content ?? "").length) + (m.tool_calls ? JSON.stringify(m.tool_calls).length : 0);
-const estimate = (msgs: OAMsg[]) => estimateTokens(msgs.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""))).join("\n"));
+/**
+ * How much of the context window the conversation uses.
+ *
+ * Tool calls and tool results count – a file the agent read is just as much context as a
+ * paragraph of the user's question, and leaving them out makes the estimate far too low.
+ */
+const estimate = (msgs: OAMsg[]) =>
+  estimateTokens(
+    msgs
+      .map((m) => {
+        const body = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
+        const calls = m.tool_calls ? JSON.stringify(m.tool_calls) : "";
+        return calls ? `${body}\n${calls}` : body;
+      })
+      .join("\n"),
+  );
 
 async function summarizeChunks(model: string, text: string, what: string, signal?: AbortSignal): Promise<string> {
   const CH = 40000;
   if (text.length <= CH) {
     const r = await completeText(model, [
-      { role: "system", content: `Condense the following ${what}. Preserve every requirement, decision, name, number, file path and all code that matters, in compact form. Output only the condensed text.` },
+      {
+        role: "system",
+        content:
+          `Condense the following ${what}. This is a running engineering task, so the summary has to be usable by someone who has to continue the work without reading the original.` +
+          `Keep: the task and its acceptance criteria, every decision and constraint, every file path that was created or changed and what it now contains, every command that was run and its outcome, the plan and the state of every sub-task, and exactly what still remains to be done.` +
+          `Drop: long file contents (the files are in the workspace – keep only the path and a one-line description), repeated output, and pleasantries.` +
+          `Output only the condensed text, as compact notes.`,
+      },
       { role: "user", content: text },
     ], { signal, source: "compaction", temperature: 0.1 });
     return r.text;
@@ -76,9 +118,20 @@ async function compact(msgs: OAMsg[], budget: number, model: string, signal?: Ab
   let kept = rest.slice(cut);
   const out: OAMsg[] = [...sys];
   if (old.length) {
-    const transcript = old.map((m) => `${m.role.toUpperCase()}: ${typeof m.content === "string" ? m.content : JSON.stringify(m.content)}`).join("\n\n");
+    const transcript = old
+      .map((m) => {
+        const body = typeof m.content === "string" ? m.content : JSON.stringify(m.content);
+        // A tool result is often a whole file or a whole listing. The summary needs the path
+        // and the fact of the change, not the bytes – they are in the workspace.
+        const head = m.role === "tool" ? body.slice(0, 2500) : body;
+        return `${m.role.toUpperCase()}: ${head}`;
+      })
+      .join("\n\n");
     const summary = await summarizeChunks(model, transcript, "earlier conversation", signal);
-    out.push({ role: "user", content: `[Summary of the earlier conversation, condensed to fit the context window]\n${summary}` }, { role: "assistant", content: "Understood. I have the earlier context." });
+    out.push(
+      { role: "user", content: `[Summary of the earlier part of this task, condensed to fit the context window. It is a continuation – the work above already exists in the workspace.]\n${summary}` },
+      { role: "assistant", content: "Understood. I have the earlier context and will carry on from there." },
+    );
   }
   // shrink very large remaining messages (largest first)
   kept = [...kept];
@@ -141,6 +194,26 @@ function stripRepeatedPrefix(buf: string, prev: string): { text: string; overlap
   return { text: buf, overlap: 0 };
 }
 
+/**
+ * The files that already exist in the folder the agent is working in.
+ *
+ * The agent is told this before it starts, because a model that cannot see the folder tends
+ * to create a second copy of the project instead of continuing the first one.
+ */
+async function listWorkingFiles(key: string, kind: "local" | "session" | "project"): Promise<string[]> {
+  if (kind === "local" || !key) return [];
+  try {
+    const { getStore } = await import("./ws-store");
+    const entries = await getStore().list(key);
+    return entries
+      .filter((e) => !e.isDir)
+      .map((e) => e.path)
+      .slice(0, 120);
+  } catch {
+    return [];
+  }
+}
+
 export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenerator<Ev> {
   const started = Date.now();
   const st = await getSettings();
@@ -168,6 +241,19 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   let skills: Skill[] = [];
   let allowed = new Set<string>();
 
+  /* ---------------------------------------------------------------- */
+  /*  The memory of the conversation                                     */
+  /* ---------------------------------------------------------------- */
+  // A long task spans many requests. The model has to be told what it already did, or it
+  // begins again from the top – which is what "press Continue and it starts over" looked
+  // like. The memory is kept next to the workspace, so it survives a reload, a new device and
+  // a request that timed out half way through.
+  const stored = req.sessionId ? await loadAgentSession(req.sessionId) : null;
+  const epoch = req.epoch ?? 0;
+  const restoredPlan: AgentPlan[] = stored?.plan ?? [];
+  const restoredTodos: AgentTodo[] = stored?.todos ?? [];
+  const boundProjectId = stored?.projectId ?? "";
+
   // The chat session owns a workspace directory of its own. Every file the agent writes and
   // every command it runs happens inside it.
   let sessionRoot: string | undefined;
@@ -184,12 +270,29 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   // This is opt-in in Settings and only ever unlocks a single directory.
   const local = localAccess(st);
   const localRoot = local.enabled ? local.root : undefined;
-  const workRoot = localRoot ?? sessionRoot;
-  const workKind: "local" | "session" = localRoot ? "local" : "session";
-  // The store key of the working folder. A local folder keeps its plain files; a chat sandbox
-  // is addressed through the workspace store, so the files survive between requests even when
-  // the deployment has no writable disk.
-  const workKey = localRoot ? "" : req.sessionId ? `session:${req.sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}` : "";
+
+  // Where the agent works. A conversation that has been bound to a project works inside that
+  // project – one folder, one set of files, no second copy of the same work.
+  let workRoot = localRoot ?? sessionRoot;
+  let workKind: "local" | "session" | "project" = localRoot ? "local" : "session";
+  let workKey = localRoot ? "" : req.sessionId ? `session:${req.sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}` : "";
+  let workFolder = req.sessionId ? "working folder" : "working folder";
+  if (!localRoot && boundProjectId) {
+    try {
+      const { getProject, projectKey } = await import("./projects");
+      const p = await getProject(boundProjectId);
+      if (p) {
+        workKind = "project";
+        workKey = projectKey(p.id, p.kind);
+        // A project that lives in the database has no directory on disk, but the agent still
+        // needs to know where it is working – the folder the workspace would use.
+        workRoot = p.path || (await import("./ws-store")).fsDirFor(workKey);
+        workFolder = p.name;
+      }
+    } catch {
+      /* fall back to the chat sandbox */
+    }
+  }
 
   if (agent) {
     const a = await agentSystemPrompt(st, workRoot);
@@ -205,13 +308,32 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           `- Run installs, builds and tests with run_command – the working directory is that folder.\n` +
           `- Be careful: this is real. Never delete or overwrite something you did not create in this session.`,
       );
-    } else if (sessionRoot) {
+    } else if (workRoot) {
+      // Tell the agent exactly what is already there. Without this it creates a second folder
+      // for the same project and the user ends up with two half-built copies of one thing.
+      const existing = await listWorkingFiles(workKey, workKind);
+      const tree = existing.length ? existing.map((f) => `  - ${f}`).join("\n") : "  (the folder is empty – you create the first file)";
       sysParts.push(
-        `# Session workspace\nYou are working in a private workspace that belongs to this conversation only.\n${sessionRoot}\n` +
-          `- Save every file you create here with write_file (paths are relative to that folder).\n` +
-          `- To improve a file that already exists, use patch_file – it proposes a diff and the user approves it. Never silently rewrite an existing file with write_file.\n` +
-          `- Run installs, builds and tests with run_command (the working directory is already the session folder).\n` +
+        `# Your workspace\nYou are working in one folder, and every path you use is relative to it.\n${workRoot}\n` +
+          `Files that already exist in it:\n${tree}\n` +
+          `- Save every new file with write_file, using a path relative to this folder.\n` +
+          `- If a file already exists, improve it with patch_file – it proposes a diff and the user approves it. Never silently rewrite it with write_file.\n` +
+          `- Keep one project in one folder: do NOT create a second top-level folder for work that already exists here. Put the entry page (index.html) at the root of this folder unless the project clearly uses a src/ layout.\n` +
+          `- Run installs, builds and tests with run_command – the working directory is already this folder.\n` +
           `- When the build is green, tell the user which files were produced and what command reproduces it.`,
+      );
+    }
+    if (boundProjectId) {
+      sysParts.push(`# This conversation is bound to a project\nThe files you create belong to the project "${workFolder}". They stay there when the conversation is closed or continued later, so keep working in the same place.`);
+    }
+    if (restoredPlan.length || restoredTodos.length) {
+      const planText = restoredPlan.map((p) => `- [${p.status}] ${p.text}`).join("\n");
+      const todoText = restoredTodos.map((t) => `- [${t.status}] #${t.id} ${t.text}`).join("\n");
+      sysParts.push(
+        `# Where you left off\nThis task was already in progress. Here is its state – continue from it, do not start over.\n` +
+          (planText ? `Plan:\n${planText}\n` : "") +
+          (todoText ? `Todo list:\n${todoText}\n` : "") +
+          (stored?.goal ? `Goal: ${stored.goal}\n` : ""),
       );
     }
     // Suggest the most relevant skills for this particular request so the model does not have to
@@ -253,10 +375,24 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   // Agent mode – a user only has to tick a server on and the tool becomes usable.
   const mcpConfigs = ((st.mcpServers ?? []) as McpServerConfig[]).filter((c) => c.enabled);
   if (mcpConfigs.length) {
-    try {
-      await ensureConnected(mcpConfigs);
-    } catch {
-      /* a broken MCP server must never break the chat */
+    // A serverless deployment cannot keep an MCP server alive between requests, so
+    // connecting eagerly would cost the whole start-up budget of every turn and buy
+    // nothing. There the cached tool list is used, and the server is contacted the moment a
+    // tool is actually called. A self-hosted install keeps the connection and pays nothing.
+    const serverless = await (async () => {
+      try {
+        const { IS_SERVERLESS } = await import("./ws-store");
+        return IS_SERVERLESS;
+      } catch {
+        return false;
+      }
+    })();
+    if (!serverless) {
+      try {
+        await ensureConnected(mcpConfigs, 8000);
+      } catch {
+        /* a broken MCP server must never break the chat */
+      }
     }
   }
   const mcpTools = await listMcpTools(mcpConfigs);
@@ -282,12 +418,71 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       `# Tools available to you\nThese MCP tools are live and you may call them directly:\n${mcpTools.map((m) => `- ${m.qualified}: ${m.tool.description || m.tool.name}`).join("\n")}\nUse them when they make the answer more accurate or complete, then answer the user normally.`,
     );
   }
+  let plan: { text: string; status: string }[] = restoredPlan;
+  let goal = stored?.goal ?? "";
+
+  /**
+   * The state of the task, pinned to the system prompt.
+   *
+   * The conversation can be condensed – this block cannot, so the goal, the plan and the todo
+   * list survive every compaction and every continuation. It is what tells the model that the
+   * task is already half done.
+   */
+  const stateBlock = () => {
+    if (!agent) return "";
+    const bits: string[] = [];
+    if (goal) bits.push(`Goal: ${goal}`);
+    if (plan.length) bits.push("Plan:" + NL + plan.map((p) => `- [${p.status}] ${p.text}`).join(NL));
+    if (todos.length) bits.push("Todo list:" + NL + todos.map((t) => `- [${t.status}] (#${t.id}) ${t.text}`).join(NL));
+    if (!bits.length) return "";
+    return `# Current task state${NL}This task is in progress. Carry on from this state – do not restart it.${NL}${bits.join(NL)}${NL}`;
+  };
+  let lastLabel: ReturnType<typeof targetLabel> | null = null;
+  let ctxLimit = 0;
+  let lastModel = "";
+  const todos: { id: number; text: string; status: string; notes?: string }[] = [...restoredTodos];
+
   const buildSystem = () => ({
     role: "system",
-    content: sysParts.join("\n\n") + (agent && textMode ? toolsAsText(toolDefs.map((d) => ({ name: d.function.name, description: d.function.description, parameters: d.function.parameters }))) : ""),
+    content: sysParts.join("\n\n") + stateBlock() + (agent && textMode ? toolsAsText(toolDefs.map((d) => ({ name: d.function.name, description: d.function.description, parameters: d.function.parameters }))) : ""),
   });
+  /* ---------------------------------------------------------------- */
+  /*  The conversation the model actually sees                            */
+  /* ---------------------------------------------------------------- */
+  // The client keeps the visible conversation; the server keeps the full tool transcript.
+  // On a follow-up turn only the newest message is new – everything before it was already
+  // processed, and replaying it would make the model redo work it has already done.
   const convo = toOA(req.messages);
   let msgs: OAMsg[] = [buildSystem(), ...convo];
+
+  if (agent && req.sessionId) {
+    const merged = mergeTranscript(stored?.transcript ?? [], req.messages, epoch, stored?.epoch ?? -1);
+    const resumeInstruction = req.resume
+      ? "Continue the task from exactly where you stopped. Do not repeat what you already did, do not restart the plan, do not ask what to do next – you already know what the task is."
+      : "";
+    if (merged.reset) {
+      // The conversation was edited or regenerated – the old memory no longer describes it.
+      msgs = [buildSystem(), ...convo];
+      // The old checklist belongs to a conversation that no longer exists. Starting it again
+      // would show the user items that have nothing to do with their new request.
+      plan = [];
+      todos.length = 0;
+      goal = "";
+      msgs[0] = buildSystem();
+    } else if (merged.base.length || merged.added.length) {
+      // Continue from the stored transcript, then add what is new. The stored transcript
+      // holds every tool call the agent already made, so it knows what it has done.
+      msgs = [buildSystem(), ...(merged.base as OAMsg[]), ...(merged.added as OAMsg[])];
+    }
+    if (resumeInstruction) msgs.push({ role: "user", content: resumeInstruction });
+    // The plan and the todo list are part of the task, not of the message flow, so they are
+    // restored and shown to the user straight away.
+    if (!merged.reset) {
+      if (restoredPlan.length) yield { t: "plan", items: restoredPlan };
+      if (restoredTodos.length) yield { t: "todos", items: restoredTodos };
+      if (stored?.goal) yield { t: "goal", text: stored.goal };
+    }
+  }
 
   // Outside agent mode the loop is only allowed a handful of MCP round-trips, which is enough
   // for a tool call followed by the final answer.
@@ -305,11 +500,28 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   let outChars = 0;
   /** The full text produced across every continuation of this turn. */
   let carried = "";
-  let plan: { text: string; status: string }[] = [];
-  let lastLabel: ReturnType<typeof targetLabel> | null = null;
-  let ctxLimit = 0;
-  let lastModel = "";
-  const todos: { id: number; text: string; status: string; notes?: string }[] = [];
+  /* ---------------------------------------------------------------- */
+  /*  Keeping the memory of the task                                     */
+  /* ---------------------------------------------------------------- */
+  // The memory is written after every step, not only at the end. A long task that is cut off
+  // by a timeout, a reload or a closed tab then resumes from the last completed step rather
+  // than from nothing.
+  const persist = async () => {
+    if (!agent || !req.sessionId) return;
+    await saveAgentSession({
+      id: req.sessionId,
+      epoch,
+      transcript: msgs.filter((m) => m.role !== "system") as AgentMessage[],
+      plan,
+      todos,
+      goal,
+      projectId: boundProjectId,
+      steps,
+      compactions,
+      continuations: conts,
+      workspace: workFolder,
+    });
+  };
 
   /* ---------------------------------------------------------------- */
   /*  Sub-agent runner (Claude Code `Task` equivalent)                  */
@@ -438,10 +650,13 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       // still assume a conservative one, because "the request was rejected for being too long"
       // is far worse than condensing a little too early.
       const effectiveCtx = ctxLimit || DEFAULT_CONTEXT_ASSUMPTION;
-      if (estimate(msgs) > effectiveCtx * 0.85 && compactions < 6) {
+      const used = estimate(msgs);
+      if (used > effectiveCtx * 0.8 && compactions < 12) {
         yield { t: "notice", level: "info", message: "Context is close to the model limit – condensing earlier content so the task can continue…" };
-        msgs = await compact(msgs, Math.floor(effectiveCtx * 0.55), req.model, signal);
+        msgs = await compact(msgs, Math.floor(effectiveCtx * 0.5), req.model, signal);
         compactions++;
+        yield { t: "compaction", before: used, after: estimate(msgs), level: "proactive" };
+        await persist();
       }
       const body: Record<string, unknown> = { messages: msgs };
       if (req.options?.temperature != null) body.temperature = req.options.temperature;
@@ -465,11 +680,14 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         yield* flush();
         const f = re.failures ?? [];
         if (re.status === 413 || (f.length && f.every((x) => x.kind === "context" || x.kind === "skipped") && f.some((x) => x.kind === "context"))) {
-          if (compactions < 6) {
+          if (compactions < 12) {
             yield { t: "notice", level: "warn", message: "The conversation exceeds the context window – condensing and retrying automatically…" };
-            const budget = Math.max(2000, Math.floor(estimate(msgs) * 0.5));
+            const before = estimate(msgs);
+            const budget = Math.max(2000, Math.floor(before * 0.5));
             msgs = await compact(msgs, budget, req.model, signal);
             compactions++;
+            yield { t: "compaction", before, after: estimate(msgs), level: "reactive" };
+            await persist();
             continue;
           }
         }
@@ -609,7 +827,17 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           skills,
           signal,
           emit,
-          onPlan: (items) => (plan = items),
+          onPlan: (items) => {
+            plan = items;
+            // The plan is part of the pinned state, so the system prompt has to be rebuilt
+            // with it before the next call.
+            msgs[0] = buildSystem();
+          },
+          goal,
+          setGoal: (text: string) => {
+            goal = text;
+            msgs[0] = buildSystem();
+          },
           spawn: st.subAgentsEnabled ? runSubAgent : undefined,
           inspect,
           searchConversation,
@@ -675,6 +903,8 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         } else {
           msgs.push({ role: "assistant", content: acc }, { role: "user", content: results.join("\n\n") });
         }
+        // The step is done - remember it, so a task that is cut off here continues here.
+        await persist();
         if (steps >= maxSteps) {
           // Outside agent mode the user expects an answer, not a step-limit error. Give the
           // model a couple of turns to deliver its final answer before giving up.
@@ -761,6 +991,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
 
       finishReason = reason || "stop";
       carried += acc;
+      // Keep the answer in the transcript so a continuation knows what was already said.
+      msgs.push({ role: "assistant", content: acc || "(no output)" });
+      await persist();
       break;
     }
   } catch (e) {
@@ -771,6 +1004,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
     return;
   }
   yield* flush();
+  await persist();
   const pt = usageIn || estimate(msgs);
   const ct = usageOut || Math.ceil(outChars / 3.6);
   const cost = estimateCost(lastModel || req.model, pt, ct);

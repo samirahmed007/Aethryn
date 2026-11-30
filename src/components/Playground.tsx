@@ -71,6 +71,10 @@ export function Playground() {
   const [dockWidth, setDockWidth] = useLocalStorage("aeth.dock.w", 520);
   const [dockRoot, setDockRoot] = useState<DockRoot | null>(null);
   const [savedProject, setSavedProject] = useState<{ id: string; name: string } | null>(null);
+  /** The project this conversation is bound to - one folder for all of its work. */
+  const [projectId, setProjectId] = useState("");
+  /** The revision of the conversation. It changes when a turn is edited or regenerated. */
+  const epochRef = useRef(0);
   const [saveSheet, setSaveSheet] = useState<{ key: number; content: string; title: string } | null>(null);
   const [savingFiles, setSavingFiles] = useState(false);
 
@@ -100,6 +104,8 @@ export function Playground() {
     const r = await api<{ chat: Chat; messages: Msg[] }>(`/api/chats/${id}`);
     setChatId(id);
     setTitle(r.chat.title);
+    epochRef.current = r.chat.epoch ?? 0;
+    setProjectId(r.chat.projectId ?? "");
     setMessages(r.messages.map((m) => ({ ...m, streaming: false })));
     localStorage.setItem("aeth.pg.last", id);
     stick.current = true;
@@ -112,6 +118,8 @@ export function Playground() {
     const id = uid();
     setChatId(id);
     setTitle("New chat");
+    epochRef.current = 0;
+    setProjectId("");
     setMessages([]);
     setInput("");
     setAtts([]);
@@ -143,10 +151,10 @@ export function Playground() {
   const save = useCallback(async (id: string, msgs: Msg[], t?: string) => {
     const clean = msgs.filter((m) => !m.streaming || m.content || m.tools?.length).map((m) => ({ ...m, streaming: false }));
     try {
-      await api(`/api/chats/${id}`, { method: "PUT", json: { title: t ?? titleRef.current, model: modelRef.current, messages: clean }, quiet: true });
+      await api(`/api/chats/${id}`, { method: "PUT", json: { title: t ?? titleRef.current, model: modelRef.current, epoch: epochRef.current, projectId, messages: clean }, quiet: true });
       loadChats(q);
     } catch (e) { clientLog("error", "chat-save", `Could not save chat: ${(e as Error).message}`); }
-  }, [loadChats, q]);
+  }, [loadChats, q, projectId]);
 
   /* ---------- scrolling ---------- */
   const onScroll = () => {
@@ -174,9 +182,12 @@ export function Playground() {
     setStreaming(true);
     stick.current = true;
     const payload = history.map((m) => ({ role: m.role, content: m.content, attachments: m.role === "user" ? m.attachments : undefined }));
-    if (cont) payload.push({ role: "user", content: "Continue exactly from where you stopped. Do not repeat anything.", attachments: undefined });
+    // In agent mode the server keeps the tool transcript, so a continuation resumes from the
+    // agent's own memory instead of replaying the visible conversation. Outside agent mode
+    // there is no memory, so the instruction travels with the messages.
+    if (cont && !modes.agent) payload.push({ role: "user", content: "Continue exactly from where you stopped. Do not repeat anything.", attachments: undefined });
     try {
-      const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, signal: ac.signal, body: JSON.stringify({ messages: payload, model: modelRef.current, mode: modes, sessionId: id, options: { temperature: opts.temperature >= 0 ? opts.temperature : undefined, systemPrompt: opts.systemPrompt || undefined, language: opts.language } }) });
+      const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, signal: ac.signal, body: JSON.stringify({ messages: payload, model: modelRef.current, mode: modes, sessionId: id, epoch: epochRef.current, resume: cont, options: { temperature: opts.temperature >= 0 ? opts.temperature : undefined, systemPrompt: opts.systemPrompt || undefined, language: opts.language } }) });
       if (!res.ok || !res.body) throw new Error(`Server returned HTTP ${res.status}`);
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -206,6 +217,8 @@ export function Playground() {
             case "evaluation": draft = { ...draft, evaluations: [...(draft.evaluations ?? []), { expression: ev.expression, passed: !!ev.passed, evidence: ev.evidence }] }; break;
             case "verification": draft = { ...draft, verification: { output: ev.output ?? "", ok: !!ev.ok } }; break;
             case "todos": draft = { ...draft, todos: ev.items }; break;
+            case "goal": draft = { ...draft, goal: ev.text }; break;
+            case "compaction": draft = { ...draft, compaction: { before: ev.before, after: ev.after, level: ev.level } }; clientLog("info", "playground", `Context compacted ${Math.round(ev.before / 1000)}K → ${Math.round(ev.after / 1000)}K tokens`); break;
             case "file": draft = { ...draft, files: [...(draft.files ?? []).filter((f) => f.path !== ev.path), { path: ev.path, name: ev.name, size: ev.size, description: ev.description }] }; break;
             case "patch": {
               const p = ev.patch as SessionPatch;
@@ -266,6 +279,8 @@ export function Playground() {
     const history = [...messages.slice(0, i), { ...messages[i], content: text }];
     const asst: Msg = { id: uid(), role: "assistant", content: "", streaming: true };
     setMessages([...history, asst]);
+    // The conversation changed, so the agent's memory of it no longer applies.
+    epochRef.current++;
     run(history, asst);
   };
   const resend = (id: string) => {
@@ -273,6 +288,7 @@ export function Playground() {
     const history = messages.slice(0, idxOf(id) + 1);
     const asst: Msg = { id: uid(), role: "assistant", content: "", streaming: true };
     setMessages([...history, asst]);
+    epochRef.current++;
     run(history, asst);
   };
   const regen = (id: string) => {
@@ -282,6 +298,7 @@ export function Playground() {
     const history = messages.slice(0, i);
     const asst: Msg = { id: uid(), role: "assistant", content: "", streaming: true, alts: old.content ? [...(old.alts ?? []), old.content] : old.alts };
     setMessages([...history, asst]);
+    epochRef.current++;
     run(history, asst);
   };
   const continueGen = () => {
@@ -437,6 +454,7 @@ export function Playground() {
           }
         }
         setSavedProject(project);
+        setProjectId(project.id);
         setSaveSheet(null);
         setDockOpen(true);
         setDockRoot({ kind: "project", id: project.id, name: project.name });
@@ -455,11 +473,13 @@ export function Playground() {
   useEffect(() => {
     const next = !chatId
       ? null
-      : modes.agent
-        ? { kind: "session" as const, id: chatId, name: title || "Session sandbox" }
-        : savedProject
-          ? { kind: "project" as const, id: savedProject.id, name: savedProject.name }
-          : null;
+      : projectId
+        ? { kind: "project" as const, id: projectId, name: savedProject?.name || title || "Project" }
+        : modes.agent
+          ? { kind: "session" as const, id: chatId, name: title || "Session sandbox" }
+          : savedProject
+            ? { kind: "project" as const, id: savedProject.id, name: savedProject.name }
+            : null;
     const t = setTimeout(() => setDockRoot(next), 0);
     return () => clearTimeout(t);
   }, [chatId, modes.agent, savedProject, title]);

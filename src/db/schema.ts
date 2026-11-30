@@ -121,6 +121,21 @@ export const chats = pgTable("chats", {
   title: text("title").notNull().default("New chat"),
   pinned: boolean("pinned").notNull().default(false),
   model: text("model").notNull().default(""),
+  /**
+   * The revision of the conversation.
+   *
+   * It changes when a turn is edited or regenerated. The agent's memory belongs to one
+   * revision, so a new one tells the agent to start its transcript again instead of
+   * continuing from something that no longer exists.
+   */
+  epoch: integer("epoch").notNull().default(0),
+  /**
+   * The project this conversation's files belong to.
+   *
+   * Binding the conversation to a project keeps every file the agent writes in one place,
+   * instead of in a throwaway sandbox that is duplicated when the files are saved.
+   */
+  projectId: text("project_id").notNull().default(""),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
@@ -298,4 +313,41 @@ export const workspaceFiles = pgTable(
     mtime: timestamp("mtime").notNull().defaultNow(),
   },
   (t) => [uniqueIndex("workspace_files_root_path_idx").on(t.root, t.path)],
+);
+
+/**
+ * The memory of an agent conversation.
+ *
+ * A long task does not fit in one request: the model has to be told what it already did, or it
+ * starts over. This table holds that memory – the tool transcript, the plan, the todo list and
+ * the project the conversation is bound to – so a conversation that is continued, retried or
+ * resumed after a timeout carries on from where it stopped instead of beginning again.
+ */
+export const agentSessions = pgTable(
+  "agent_sessions",
+  {
+    id: text("id").primaryKey(),
+    /** Bumped whenever the conversation is edited or regenerated – it invalidates the memory. */
+    epoch: integer("epoch").notNull().default(0),
+    /** The tool transcript, as an OpenAI-shaped message array. */
+    transcript: text("transcript").notNull().default("[]"),
+    /** The visible plan. */
+    plan: text("plan").notNull().default("[]"),
+    /** The structured todo list. */
+    todos: text("todos").notNull().default("[]"),
+    /** What the agent is trying to achieve, in its own words. */
+    goal: text("goal").notNull().default(""),
+    /** The project this conversation is bound to, if any. */
+    projectId: text("project_id").notNull().default(""),
+    /** How many tool steps the conversation has taken. */
+    steps: integer("steps").notNull().default(0),
+    /** How many times the context has been condensed. */
+    compactions: integer("compactions").notNull().default(0),
+    /** How many times a reply had to be resumed. */
+    continuations: integer("continuations").notNull().default(0),
+    /** The name of the folder the agent is working in. */
+    workspace: text("workspace").notNull().default(""),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("agent_sessions_updated_idx").on(t.updatedAt)],
 );

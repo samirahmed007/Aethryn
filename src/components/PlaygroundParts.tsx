@@ -1,6 +1,6 @@
 "use client";
 import { memo, useEffect, useState } from "react";
-import { Archive, Bot, Brain, Check, Copy, Download, FileText, Globe, ImageIcon, ListChecks, Pencil, RefreshCw, RotateCcw, Search, SquareTerminal, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, Wand2, X, CornerDownRight, Play, TriangleAlert, Sparkles, FilePen, FileDown, Save } from "lucide-react";
+import { Archive, Bot, Brain, Check, Copy, Download, FileText, Globe, ImageIcon, ListChecks, Pencil, RefreshCw, RotateCcw, Scissors, Search, SquareTerminal, Target, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, Wand2, X, CornerDownRight, Play, TriangleAlert, Sparkles, FilePen, FileDown, Save } from "lucide-react";
 import { Disclosure, SelectChevron } from "./icons";
 import { Markdown, extractCodeBlocks, zipBlocks } from "./Markdown";
 import { Spinner, cx } from "./ui";
@@ -39,6 +39,10 @@ export type Msg = {
   verification?: { output: string; ok: boolean };
   /** Structured todo list maintained by the agent. */
   todos?: { id: number; text: string; status: string; notes?: string }[];
+  /** The objective of the task, pinned by the agent. */
+  goal?: string;
+  /** How the context window was condensed during this turn. */
+  compaction?: { before: number; after: number; level: string };
 };
 
 export const mdToPlain = (s: string) =>
@@ -100,7 +104,7 @@ function ToolCard({ t }: { t: ToolCall }) {
 function Activity({ m }: { m: Msg }) {
   const tools = m.tools ?? [];
   const [open, setOpen] = useState(true);
-  if (!tools.length && !m.plan?.length && !m.steps?.length && !m.agentRuns?.length && !m.evaluations?.length && !m.verification) return null;
+  if (!tools.length && !m.plan?.length && !m.steps?.length && !m.agentRuns?.length && !m.evaluations?.length && !m.verification && !m.todos?.length && !m.goal && !m.compaction) return null;
   const real = tools.filter((t) => t.name !== "update_plan");
   const done = m.plan?.filter((p) => p.status === "done").length ?? 0;
   return (
@@ -111,6 +115,32 @@ function Activity({ m }: { m: Msg }) {
           <span className="font-medium">{s.label}</span><span className="min-w-0 flex-1 truncate text-faint">{s.detail}</span>
         </div>
       ))}
+      {m.goal && (
+        <div className="rounded-2xl bg-panel2/70 p-3.5 ring-1 ring-line">
+          <div className="mb-1.5 flex items-center gap-2 text-[12.5px] font-semibold"><Target size={14} className="text-accent2" /> Goal</div>
+          <div className="text-[12.5px] leading-relaxed text-fg/90">{m.goal}</div>
+        </div>
+      )}
+      {!!m.todos?.length && (
+        <div className="rounded-2xl bg-panel2/70 p-3.5 ring-1 ring-line">
+          <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold"><ListChecks size={14} className="text-accent2" /> Todo list <span className="badge badge-blue">{m.todos.filter((t) => t.status === "done").length}/{m.todos.length}</span></div>
+          <div className="space-y-1.5">
+            {m.todos.map((t) => (
+              <div key={t.id} className="flex items-start gap-2 text-[12.5px]">
+                {t.status === "done" ? <Check size={14} className="mt-0.5 flex-none text-accent2" /> : t.status === "blocked" ? <TriangleAlert size={14} className="mt-0.5 flex-none text-warn" /> : t.status === "in_progress" ? <span className="mt-1 flex-none"><Spinner size={11} /></span> : <span className="mt-1 h-3 w-3 flex-none rounded-full ring-1 ring-faint" />}
+                <span className={cx(t.status === "done" && "text-faint line-through", t.status === "in_progress" && "font-semibold")}>{t.text}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+      {!!m.compaction && (
+        <div className="flex items-center gap-2 rounded-xl bg-panel2/70 px-3 py-2 text-[12px] text-muted ring-1 ring-line">
+          <Scissors size={13} className="flex-none text-accent2" />
+          <span className="min-w-0 flex-1">Context compacted to make room for the rest of the task</span>
+          <span className="flex-none font-mono text-[11px] text-faint">{Math.round(m.compaction.before / 1000)}K → {Math.round(m.compaction.after / 1000)}K</span>
+        </div>
+      )}
       {!!m.plan?.length && (
         <div className="rounded-2xl bg-panel2/70 p-3.5 ring-1 ring-line">
           <div className="mb-2 flex items-center gap-2 text-[12.5px] font-semibold"><ListChecks size={14} className="text-accent2" /> Plan <span className="badge badge-green">{done}/{m.plan.length}</span></div>

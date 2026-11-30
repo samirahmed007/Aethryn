@@ -25,6 +25,10 @@ export type AgentContext = {
   searchConversation?: (query: string) => Promise<string> | string;
   /** Structured todo list shared between the agent and the UI. */
   todos?: { id: number; text: string; status: string; notes?: string }[];
+  /** The single objective of the task, pinned so it survives compaction. */
+  goal?: string;
+  /** Pins the goal – the engine keeps it and restores it on the next turn. */
+  setGoal?: (text: string) => void;
   /**
    * The workspace root every file tool resolves against.
    *
@@ -33,8 +37,8 @@ export type AgentContext = {
    * switched on it is instead the folder on the real machine the user allowed.
    */
   root?: string;
-  /** Whether the root is the chat sandbox or a folder on the machine. */
-  rootKind?: "session" | "local";
+  /** Whether the root is the chat sandbox, a project, or a folder on the machine. */
+  rootKind?: "session" | "local" | "project";
   /**
    * The workspace store key for the root.
    *
@@ -84,9 +88,13 @@ function renderTree(nodes: ws.TreeNode[], indent = ""): string {
 export async function executeTool(name: string, a: Record<string, any>, ctx: AgentContext): Promise<ToolResult> {
   // Run the tool inside the session workspace when one is active. The AsyncLocalStorage scope
   // keeps every relative path inside the tool rooted at the session directory.
-  if (ctx.root) {
+  //
+  // The scope is entered whenever there is a store key *or* a directory to root at. A project
+  // that lives in the database has no directory, but it still has a key – without the scope the
+  // tools would fall back to the shared workspace and write into the wrong place.
+  if (ctx.root || ctx.rootKey) {
     const key = ctx.rootKey ?? "";
-    return ws.runInStore(ctx.root, key, ctx.rootKind ?? "session", () => runTool(name, a, ctx));
+    return ws.runInStore(ctx.root || ws.currentRoot(), key, ctx.rootKind ?? "session", () => runTool(name, a, ctx));
   }
   return runTool(name, a, ctx);
 }
@@ -288,6 +296,15 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
         return { ok: true, output: clip(String(out), 20000, 10000) };
       }
 
+      case "set_goal": {
+        const text = String(a.text ?? "").trim();
+        if (!text) return { ok: false, output: "A goal needs a text." };
+        ctx.goal = text;
+        ctx.setGoal?.(text);
+        ctx.emit({ t: "goal", text });
+        return { ok: true, output: `Goal pinned: ${text}` };
+      }
+
       case "todo": {
         const action = String(a.action || "list");
         const list = ctx.todos ?? [];
@@ -307,8 +324,23 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
           return { ok: true, output: `Added todo #${id}: ${a.text}` };
         }
         if (action === "update") {
-          const item = list.find((t) => t.id === Number(a.id));
-          if (!item) return { ok: false, output: `No todo with id ${a.id}.` };
+          // The model often updates a todo without repeating its id. Matching the text first
+          // and falling back to the single open item keeps the list working instead of
+          // failing with "No todo with id undefined".
+          let item = list.find((t) => t.id === Number(a.id));
+          if (!item && a.text) {
+            const wanted = String(a.text).toLowerCase();
+            item = list.find((t) => t.text.toLowerCase() === wanted) ?? list.find((t) => t.text.toLowerCase().includes(wanted));
+          }
+          if (!item && a.id === undefined && list.length === 1) item = list[0];
+          if (!item && a.id === undefined && list.length) {
+            const open = list.find((t) => t.status !== "done");
+            if (open) item = open;
+          }
+          if (!item) {
+            const known = list.map((t) => `#${t.id} "${t.text}"`).join(", ") || "(the list is empty)";
+            return { ok: false, output: `There is no todo to update. Known todos: ${known}. Call todo with action "list" first, or action "add" to create one.` };
+          }
           if (a.text) item.text = String(a.text);
           if (a.status) item.status = String(a.status);
           if (a.notes !== undefined) item.notes = String(a.notes);
@@ -351,7 +383,8 @@ export async function agentSystemPrompt(st: Settings, root?: string): Promise<{ 
 
 # Operating principles
 - Work autonomously until the task is FULLY complete and verified. Never stop after a partial result; never say you will do something later – do it now with tools.
-- Start multi-step tasks by calling update_plan with a concrete checklist; keep it current (one item in_progress).
+- Start multi-step tasks by calling set_goal with the single objective of the task, then update_plan with a concrete checklist; keep both current (one item in_progress). The goal, the plan and the todo list are what let a long task survive a continuation, so keep them accurate.
+- For a long task, maintain the todo list with the todo tool: add an item when you start a piece of work, mark it done when it is finished. Never let the list drift out of date.
 - Explore before changing: list_files, read_file, grep_files. Prefer small, verifiable steps.
 - Build real deliverables in the workspace: write complete files (no placeholders, no "rest of code here"). For very large files, write in several chunks with append=true.
 - Never truncate. If the user asked for 200 lines or 10 files, deliver 200 lines or 10 files. A partial answer is a failure.
@@ -365,10 +398,11 @@ export async function agentSystemPrompt(st: Settings, root?: string): Promise<{ 
 - Prove your work before answering: run the build and the tests, or call evaluate with the acceptance criterion. Never claim something works that you did not run.
 - Use load_skill when a skill matches the task (see list below) and follow its instructions.
 - Deliver outputs with deliver_file (single files) or create_archive (ZIP bundles of multiple files/projects) so the user can download them.
-- Keep every deliverable inside one clearly named top-level folder with an index.html or README.md at its root, so the side panel can browse it, preview it and publish it.
+- Work in the folder you were given. Do NOT wrap your work in an extra top-level folder: the side panel previews and publishes that folder, so the entry page belongs at its root (index.html), not one level down. If a folder for the project is already listed in your workspace, work inside it and improve what is there.
 - The user can see your work live: the file tree, a code editor, a preview, your shell commands and a publish button are all in the side panel next to this conversation.
 - If a tool call fails, diagnose and adapt – try another approach rather than giving up.
 - Finish with a concise final answer: what you built/found, where files are, how to run/verify, and any caveats. Use Markdown.
+- This conversation may be continued later, in a fresh request, with everything you have already done still in the workspace. That is why the goal, the plan and the todo list matter: they are your memory. Assume you will be interrupted and asked to carry on, so leave the work in a state you can pick up.
 
 # Environment
 Workspace root: ${root ?? ws.WS_ROOT}. All tool paths are relative to it. Shell: ${process.platform}. Node and Python are normally available.

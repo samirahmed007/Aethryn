@@ -115,6 +115,15 @@ export const MCP_PRESETS: McpPreset[] = [
     config: { transport: "stdio", command: "npx", args: ["-y", "@modelcontextprotocol/server-brave-search"], env: { BRAVE_API_KEY: "" }, timeoutMs: 120_000 },
   },
   {
+    id: "deepwiki",
+    name: "DeepWiki",
+    description: "Ask anything about any public GitHub repository and get an answer grounded in that codebase. Runs over HTTP, so it also works on a serverless host.",
+    tools: ["ask_wiki_question", "read_wiki_structure", "read_wiki_contents"],
+    free: true,
+    category: "knowledge",
+    config: { transport: "http", url: "https://mcp.deepwiki.com/mcp", timeoutMs: 60_000 },
+  },
+  {
     id: "playwright",
     name: "Playwright",
     description: "Drive a real browser: open pages, click, fill forms and take screenshots. Downloads Chromium on first run.",

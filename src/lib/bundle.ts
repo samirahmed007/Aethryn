@@ -32,22 +32,7 @@ const MIME_EXT: Record<string, string> = {
   otf: "font/otf",
 };
 
-/** The file the preview should open for a project, in the order they are looked for. */
-export const ENTRY_CANDIDATES = [
-  "index.html",
-  "dist/index.html",
-  "build/index.html",
-  "out/index.html",
-  "public/index.html",
-  "src/index.html",
-];
-
-/** Find the entry page among a list of file paths. */
-export function findEntry(paths: string[]): string | null {
-  const set = new Set(paths);
-  for (const c of ENTRY_CANDIDATES) if (set.has(c)) return c;
-  return paths.find((p) => p.endsWith(".html")) ?? null;
-}
+export { ENTRY_CANDIDATES, findEntry } from "./entry";
 
 /** Resolve a relative reference against the folder of the page that uses it. */
 function resolveRef(baseDir: string, ref: string): string {

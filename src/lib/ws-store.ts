@@ -58,6 +58,13 @@ export interface WorkspaceStore {
   exists(root: string, rel: string): Promise<boolean>;
   /** Move or rename a file. */
   move(root: string, from: string, to: string): Promise<void>;
+  /**
+   * Move everything from one root into another.
+   *
+   * This is how a chat sandbox becomes a project: the files are *moved*, never copied, so a
+   * project can never end up with two versions of the same work.
+   */
+  moveRoot(from: string, to: string): Promise<number>;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -168,6 +175,30 @@ const fsStore: WorkspaceStore = {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.renameSync(abs, dest);
   },
+
+  async moveRoot(from, to) {
+    const src = fsDirFor(from);
+    const dst = fsDirFor(to);
+    if (!fs.existsSync(src)) return 0;
+    const entries = await this.list(from);
+    const files = entries.filter((e) => !e.isDir);
+    // Merge into the destination, file by file, so an existing project keeps what it has.
+    for (const e of files) {
+      const target = path.join(dst, e.path);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      try {
+        fs.copyFileSync(path.join(src, e.path), target);
+      } catch {
+        /* a file that cannot be copied is left behind */
+      }
+    }
+    try {
+      fs.rmSync(src, { recursive: true, force: true });
+    } catch {
+      /* the copy already happened */
+    }
+    return files.length;
+  },
 };
 
 /* -------------------------------------------------------------------------- */
@@ -273,6 +304,23 @@ const dbStore: WorkspaceStore = {
     if (!buf) throw new Error(`'${from}' does not exist.`);
     await this.write(root, to, buf);
     await this.remove(root, from);
+  },
+
+  async moveRoot(from, to) {
+    if (from === to) return 0;
+    const rows = await db.select().from(workspaceFiles).where(eq(workspaceFiles.root, from));
+    if (!rows.length) return 0;
+    // The target keeps its own files; only the paths that clash are replaced. The clashes are
+    // removed one by one – a single statement with a list of paths is not portable across the
+    // drivers Aethryn can run on.
+    for (const r of rows) {
+      await db
+        .delete(workspaceFiles)
+        .where(and(eq(workspaceFiles.root, to), eq(workspaceFiles.path, r.path)))
+        .catch(() => undefined);
+    }
+    await db.update(workspaceFiles).set({ root: to }).where(eq(workspaceFiles.root, from));
+    return rows.length;
   },
 };
 

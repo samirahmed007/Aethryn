@@ -17,8 +17,11 @@ type M = { id: string; role: string; content: string; [k: string]: unknown };
 export const PUT = wrap<{ id: string }>(async (req, { id }) => {
   const b = await req.json();
   const set: Record<string, unknown> = { updatedAt: new Date() };
-  for (const k of ["title", "pinned", "model"]) if (k in b) set[k] = b[k];
-  await db.insert(chats).values({ id, title: b.title ?? "New chat", model: b.model ?? "" }).onConflictDoNothing();
+  for (const k of ["title", "pinned", "model", "epoch", "projectId"]) if (k in b) set[k] = b[k];
+  await db
+    .insert(chats)
+    .values({ id, title: b.title ?? "New chat", model: b.model ?? "", epoch: b.epoch ?? 0, projectId: b.projectId ?? "" })
+    .onConflictDoNothing();
   await db.update(chats).set(set).where(eq(chats.id, id));
   if (Array.isArray(b.messages)) {
     await db.transaction(async (tx) => {

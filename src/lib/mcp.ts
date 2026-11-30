@@ -107,6 +107,33 @@ function spawnServer(cfg: McpServerConfig): ChildProcess {
 /*  HTTP transport                                                     */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Read the JSON-RPC answer out of an MCP response.
+ *
+ * A streamable-HTTP server may answer with a single JSON body or with an SSE stream, and the
+ * answer can be in any of the frames – it is not always the first one.
+ */
+function parseRpcBody(text: string, id: number): RpcResult {
+  const candidates: string[] = [];
+  const trimmed = text.trim();
+  if (trimmed) candidates.push(trimmed);
+  for (const line of text.split("\n")) {
+    const t = line.trim();
+    if (t.startsWith("data:")) candidates.push(t.slice(5).trim());
+  }
+  for (const c of candidates) {
+    if (!c || c === "[DONE]") continue;
+    try {
+      const j = JSON.parse(c) as RpcResult & { id?: number };
+      // A notification carries no answer; keep looking.
+      if (j.id === undefined || j.id === id) return j;
+    } catch {
+      /* not a JSON frame */
+    }
+  }
+  return { error: { code: -1, message: "MCP server returned a response that could not be understood" } };
+}
+
 async function httpCall(cfg: McpServerConfig, method: string, params: unknown, id: number): Promise<RpcResult> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), cfg.timeoutMs ?? DEFAULT_TIMEOUT);
@@ -125,19 +152,38 @@ async function httpCall(cfg: McpServerConfig, method: string, params: unknown, i
     });
     const sid = res.headers.get("mcp-session-id");
     if (sid && rec) rec.sessionId = sid;
-    if (!res.ok) return { error: { code: res.status, message: `HTTP ${res.status} from MCP server` } };
-    const text = await res.text();
-    // Streamable HTTP may answer with SSE frames.
-    const line = text.split("\n").find((l) => l.startsWith("data:"))?.slice(5).trim() ?? text;
-    try {
-      return JSON.parse(line) as RpcResult;
-    } catch {
-      return { error: { code: -1, message: "MCP server returned a non-JSON response" } };
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      return { error: { code: res.status, message: `HTTP ${res.status} from the MCP server${body ? `: ${body.slice(0, 200)}` : ""}` } };
     }
+    // A notification is answered with 202 and no body.
+    if (res.status === 202) return { result: {} };
+    const text = await res.text();
+    return parseRpcBody(text, id);
   } catch (e) {
-    return { error: { code: -1, message: (e as Error).message } };
+    const msg = (e as Error).name === "AbortError" ? `The MCP server did not answer within ${Math.round((cfg.timeoutMs ?? DEFAULT_TIMEOUT) / 1000)}s` : (e as Error).message;
+    return { error: { code: -1, message: msg } };
   } finally {
     clearTimeout(timer);
+  }
+}
+
+/** Tell an HTTP MCP server that the handshake is complete. */
+async function httpNotify(cfg: McpServerConfig, method: string, params: unknown): Promise<void> {
+  const rec = state.get(cfg.id);
+  try {
+    await fetch(cfg.url!, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(rec?.sessionId ? { "mcp-session-id": rec.sessionId } : {}),
+        ...(cfg.headers ?? {}),
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method, params }),
+    });
+  } catch {
+    /* a server that does not want the notification is still usable */
   }
 }
 
@@ -252,6 +298,8 @@ export async function connectServer(cfg: McpServerConfig): Promise<McpServerStat
         clientInfo: { name: "aethryn", version: "1.1.0" },
       }, rpcId(rec));
       if (init.error) throw new Error(init.error.message);
+      // The handshake is only complete once the client says so.
+      await httpNotify(cfg, "notifications/initialized", {});
     }
 
     const list = cfg.transport === "stdio"
@@ -261,6 +309,9 @@ export async function connectServer(cfg: McpServerConfig): Promise<McpServerStat
     const raw = (list.result as { tools?: { name: string; description?: string; inputSchema?: Record<string, unknown> }[] })?.tools ?? [];
     rec.tools = raw.map((t) => ({ name: t.name, description: t.description ?? "", inputSchema: t.inputSchema ?? { type: "object", properties: {} } }));
     rec.connected = true;
+    // Remember the tool list, so the next request knows what this server offers even before
+    // it has been contacted again.
+    void writeCache(cfg.id, rec.tools);
     rec.error = undefined;
     return { id: cfg.id, name: cfg.name, enabled: true, connected: true, tools: rec.tools };
   } catch (e) {
@@ -296,15 +347,17 @@ export async function ensureConnected(configs: McpServerConfig[], timeoutMs = 20
 }
 
 export async function callTool(cfg: McpServerConfig, tool: string, args: Record<string, unknown>): Promise<{ ok: boolean; output: string }> {
-  const rec = state.get(cfg.id);
-  if (!rec?.connected) {
+  // The server may be asleep – a new instance, or one that was restarted. Connect it again
+  // and read the state as it is *after* the reconnect, not before it.
+  if (!state.get(cfg.id)?.connected) {
     const st = await connectServer(cfg);
     if (!st.connected) return { ok: false, output: `MCP server '${cfg.name}' is not connected: ${st.error ?? "unknown error"}` };
   }
+  const rec = state.get(cfg.id)!;
   const params = { name: tool, arguments: args ?? {} };
-  const res = rec!.proc
-    ? await stdioCall(cfg, "tools/call", params, rpcId(rec!))
-    : await httpCall(cfg, "tools/call", params, rpcId(rec!));
+  const res = rec.proc
+    ? await stdioCall(cfg, "tools/call", params, rpcId(rec))
+    : await httpCall(cfg, "tools/call", params, rpcId(rec));
   if (res.error) return { ok: false, output: `MCP error ${res.error.code}: ${res.error.message}` };
   const result = res.result as { content?: { type: string; text?: string }[]; isError?: boolean } | undefined;
   const text = (result?.content ?? [])
@@ -318,13 +371,62 @@ export async function callTool(cfg: McpServerConfig, tool: string, args: Record<
   return { ok: !result?.isError, output: text || "(no output)" };
 }
 
-/** Every MCP tool currently connected, namespaced for the model. */
+/* ------------------------------------------------------------------ */
+/*  The tool cache                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The last known tool list of every server.
+ *
+ * A serverless deployment starts with nothing: every request is a fresh instance, so an MCP
+ * server has to be contacted again for every turn. That is slow, and a server that is briefly
+ * unavailable would silently change what the model can call. The tool list is therefore
+ * cached in the settings, so the tool belt stays the same from one turn to the next – and the
+ * model is not confused by a tool that appears and disappears.
+ */
+type ToolCache = Record<string, { tools: McpTool[]; at: number }>;
+
+async function readCache(): Promise<ToolCache> {
+  try {
+    const { getSettings } = await import("./store");
+    const st = await getSettings();
+    const raw = (st as unknown as { mcpToolCache?: ToolCache }).mcpToolCache;
+    return raw && typeof raw === "object" ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeCache(id: string, tools: McpTool[]): Promise<void> {
+  try {
+    const { getSettings, setSettings } = await import("./store");
+    const cache = await readCache();
+    cache[id] = { tools, at: Date.now() };
+    await setSettings({ mcpToolCache: cache } as never);
+  } catch {
+    /* the cache is an optimisation, never a requirement */
+  }
+}
+
+/** The tool list of a server as it was last seen. */
+export async function cachedTools(id: string): Promise<McpTool[]> {
+  const cache = await readCache();
+  return cache[id]?.tools ?? [];
+}
+
+/** Every MCP tool the agent may call, namespaced for the model.
+ *
+ * A server that is connected right now reports its live tools; a server that is not is
+ * represented by its cached tools, so the tool belt does not change between turns. The call
+ * itself reconnects the server if it has to.
+ */
 export async function listMcpTools(configs: McpServerConfig[]): Promise<{ cfg: McpServerConfig; tool: McpTool; qualified: string }[]> {
   const out: { cfg: McpServerConfig; tool: McpTool; qualified: string }[] = [];
+  const cache = await readCache();
   for (const cfg of configs.filter((c) => c.enabled)) {
     const rec = state.get(cfg.id);
-    if (!rec?.connected) continue;
-    for (const tool of rec.tools) {
+    const tools = rec?.connected ? rec.tools : (cache[cfg.id]?.tools ?? []);
+    for (const tool of tools) {
       out.push({ cfg, tool, qualified: `mcp__${cfg.id}__${tool.name}` });
     }
   }

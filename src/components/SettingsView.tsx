@@ -9,7 +9,7 @@ import { api } from "@/lib/client";
 import type { AppSettings } from "@/lib/types";
 import { Logo } from "./Logo";
 
-type McpStatus = { id: string; name: string; enabled: boolean; connected: boolean; tools: { name: string }[]; error?: string; transport?: "http" | "stdio"; url?: string; command?: string; args?: string[] };
+type McpStatus = { id: string; name: string; enabled: boolean; connected: boolean; tools: { name: string }[]; error?: string; transport?: "http" | "stdio"; url?: string; command?: string; args?: string[]; cached?: boolean; lastError?: string };
 
 function Row({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
   return (
@@ -213,13 +213,32 @@ node desktop/aethryn-tray.js
                   <div className="text-[13px] font-semibold">{m.name || m.id}</div>
                   <div className="text-[11px] text-faint">{m.transport === "http" ? m.url : `${m.command} ${(m.args ?? []).join(" ")}`}</div>
                 </div>
-                <span className={cx("badge", m.connected ? "badge-green" : m.error ? "badge-red" : "badge")}>
-                  {m.connected ? `${m.tools.length} tools` : m.error ? "error" : "not connected"}
+                <span className={cx("badge", m.connected ? "badge-green" : m.cached ? "badge-blue" : m.error ? "badge-red" : "badge")}>
+                  {m.connected ? `${m.tools.length} tools · live` : m.cached ? `${m.tools.length} tools · cached` : m.error ? "error" : "not connected"}
                 </span>
                 <button className="btn btn-sm" onClick={async () => { await api("/api/mcp", { json: { action: "connect", id: m.id } }); loadMcp(); }}>Connect</button>
+                <button
+                  className="btn btn-sm"
+                  title="Connect, time the handshake and list the tools"
+                  onClick={async () => {
+                    const r = await api<{ ok: boolean; message?: string; ms?: number; tools?: { name: string }[]; error?: string }>("/api/mcp", { json: { action: "test", id: m.id } });
+                    if (r.ok) toast(`${m.name || m.id} answered in ${r.ms ?? 0} ms${r.tools?.length ? ` · ${r.tools.length} tools` : ""}${r.message ? ` · ${r.message}` : ""}`, "ok");
+                    else toast(r.error || r.message || "The server did not answer.", "err");
+                    loadMcp();
+                  }}
+                >
+                  Test
+                </button>
                 <button className="btn btn-icon btn-sm btn-danger" onClick={async () => { await api("/api/mcp", { json: { action: "remove", id: m.id } }); loadMcp(); }}><Trash2 size={13} /></button>
               </div>
               {m.error && <div className="mt-2 text-[11.5px] text-danger">{m.error}</div>}
+              {!m.error && m.lastError && !m.connected && <div className="mt-2 text-[11.5px] text-warn">Last attempt: {m.lastError}</div>}
+              {m.cached && !m.connected && (
+                <div className="mt-2 text-[11.5px] text-faint">
+                  The server is asleep, so the tools it offered last time are kept. The agent can still
+                  call them here; on a serverless host the connection itself cannot be held open.
+                </div>
+              )}
               {!!m.tools.length && <div className="mt-2 flex flex-wrap gap-1.5">{m.tools.map((t) => <span key={t.name} className="badge badge-blue font-mono text-[10px]">mcp__{m.id}__{t.name}</span>)}</div>}
             </div>
           ))}

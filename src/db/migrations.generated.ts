@@ -65,5 +65,16 @@ export const INLINE_MIGRATIONS: InlineMigration[] = [
       "CREATE UNIQUE INDEX \"workspace_files_root_path_idx\" ON \"workspace_files\" USING btree (\"root\",\"path\");",
       "CREATE INDEX \"workspace_projects_updated_idx\" ON \"workspace_projects\" USING btree (\"updated_at\");"
     ]
+  },
+  {
+    "tag": "0003_ambitious_garia",
+    "when": 1796043753899,
+    "hash": "85d6636f867ff29400359ee431ca6f19c14c4b38b5df3fa098edb0eb5f2683cf",
+    "statements": [
+      "CREATE TABLE \"agent_sessions\" (\n\t\"id\" text PRIMARY KEY NOT NULL,\n\t\"epoch\" integer DEFAULT 0 NOT NULL,\n\t\"transcript\" text DEFAULT '[]' NOT NULL,\n\t\"plan\" text DEFAULT '[]' NOT NULL,\n\t\"todos\" text DEFAULT '[]' NOT NULL,\n\t\"goal\" text DEFAULT '' NOT NULL,\n\t\"project_id\" text DEFAULT '' NOT NULL,\n\t\"steps\" integer DEFAULT 0 NOT NULL,\n\t\"compactions\" integer DEFAULT 0 NOT NULL,\n\t\"continuations\" integer DEFAULT 0 NOT NULL,\n\t\"workspace\" text DEFAULT '' NOT NULL,\n\t\"updated_at\" timestamp DEFAULT now() NOT NULL\n);",
+      "ALTER TABLE \"chats\" ADD COLUMN \"epoch\" integer DEFAULT 0 NOT NULL;",
+      "ALTER TABLE \"chats\" ADD COLUMN \"project_id\" text DEFAULT '' NOT NULL;",
+      "CREATE INDEX \"agent_sessions_updated_idx\" ON \"agent_sessions\" USING btree (\"updated_at\");"
+    ]
   }
 ];

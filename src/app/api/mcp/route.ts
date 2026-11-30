@@ -1,6 +1,6 @@
 import { json, bad, wrap } from "@/lib/api";
 import { getSettings, setSettings } from "@/lib/store";
-import { connectServer, disconnectAll, serverStatuses, type McpServerConfig } from "@/lib/mcp";
+import { connectServer, disconnectAll, serverStatuses, cachedTools, callTool, type McpServerConfig } from "@/lib/mcp";
 import { MCP_PRESETS, presetToConfig } from "@/lib/mcp-presets";
 
 export const dynamic = "force-dynamic";
@@ -15,8 +15,15 @@ export const GET = wrap(async () => {
   const st = await getSettings();
   const list = (st as unknown as { mcpServers?: McpServerConfig[] }).mcpServers ?? [];
   const statuses = serverStatuses(list);
-  // Merge the configuration back in so the UI can render the URL/command of each server.
-  const merged = statuses.map((s) => ({ ...s, ...(list.find((c) => c.id === s.id) ?? {}) }));
+  // Merge the configuration back in so the UI can render the URL/command of each server, and
+  // add the tool list the server had the last time it answered – a server that is currently
+  // unreachable still shows what it offers.
+  const merged = [];
+  for (const s of statuses) {
+    const cfg = list.find((c) => c.id === s.id) ?? {};
+    const known = s.tools.length ? s.tools : await cachedTools(s.id);
+    merged.push({ ...s, ...cfg, tools: known, cached: !s.connected && known.length > 0, lastError: s.connected ? undefined : s.error });
+  }
   const presets = MCP_PRESETS.map((p) => ({
     id: p.id,
     name: p.name,
@@ -90,6 +97,33 @@ export const POST = wrap(async (req) => {
   if (action === "disconnect") {
     disconnectAll();
     return json({ ok: true });
+  }
+
+  // Connect a server and report exactly what happened, so the user is never left guessing.
+  if (action === "test") {
+    const cfg = list.find((x) => x.id === b.id);
+    if (!cfg) return bad("Unknown MCP server.");
+    const started = Date.now();
+    const st2 = await connectServer(cfg);
+    return json({
+      ok: st2.connected,
+      status: st2,
+      ms: Date.now() - started,
+      message: st2.connected
+        ? `Connected in ${Date.now() - started} ms · ${st2.tools.length} tool${st2.tools.length === 1 ? "" : "s"} available.`
+        : st2.error ?? "The server could not be reached.",
+    });
+  }
+
+  // Call one tool by hand – the quickest way to find out whether a server really works.
+  if (action === "call") {
+    const cfg = list.find((x) => x.id === b.id);
+    if (!cfg) return bad("Unknown MCP server.");
+    const tool = String(b.tool ?? "");
+    if (!tool) return bad("A tool name is required.");
+    const args = b.args && typeof b.args === "object" ? (b.args as Record<string, unknown>) : {};
+    const r = await callTool(cfg, tool, args);
+    return json({ ok: r.ok, output: r.output.slice(0, 8000) });
   }
 
   return bad("Unknown action.");

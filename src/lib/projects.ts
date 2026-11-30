@@ -338,13 +338,32 @@ export async function projectMove(id: string, from: string, to: string): Promise
  *
  * This is what "save all files to the workspace" uses – the code an assistant produced in a
  * plain chat becomes a real project on disk.
+ *
+ * When the conversation already has a sandbox, its files are *moved* into the project rather
+ * than copied: one project, one set of files, no second copy of the same work.
  */
 export async function saveFilesToProject(
   name: string,
   files: { path: string; content: string }[],
   opts: { kind?: ProjectKind; sessionId?: string; description?: string } = {},
-): Promise<{ project: Project; written: string[] }> {
-  const project = await createProject({ name, kind: opts.kind ?? "chat", sessionId: opts.sessionId, description: opts.description });
+): Promise<{ project: Project; written: string[]; moved: number }> {
+  let project = opts.sessionId ? await findProjectBySession(opts.sessionId) : null;
+  let moved = 0;
+  if (!project) {
+    project = await createProject({ name, kind: opts.kind ?? "chat", sessionId: opts.sessionId, description: opts.description });
+  }
+  // Move the chat sandbox into the project so the agent keeps working in the same place.
+  if (opts.sessionId) {
+    const from = `session:${opts.sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+    const to = projectKey(project.id, project.kind);
+    if (from !== to) {
+      try {
+        moved = await getStore().moveRoot(from, to);
+      } catch {
+        /* the files stay where they are */
+      }
+    }
+  }
   const written: string[] = [];
   for (const f of files) {
     const rel = cleanRel(f.path);
@@ -357,7 +376,18 @@ export async function saveFilesToProject(
     }
   }
   await touchProject(project.id);
-  return { project: (await getProject(project.id)) ?? project, written };
+  return { project: (await getProject(project.id)) ?? project, written, moved };
+}
+
+/** The project a conversation is bound to, if there is one. */
+export async function findProjectBySession(sessionId: string): Promise<Project | null> {
+  if (!sessionId) return null;
+  for (const kind of ["chat", "media"] as const) {
+    const metas = await listProjects(kind);
+    const hit = metas.find((p) => p.sessionId === sessionId);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 /** True when the workspace is kept in temporary storage rather than on disk. */

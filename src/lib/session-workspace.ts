@@ -257,7 +257,7 @@ export async function proposePatch(
     content?: string;
     kind?: PatchKind;
   },
-  opts: { root?: string; kind?: "session" | "local"; rootKey?: string } = {},
+  opts: { root?: string; kind?: "session" | "local" | "project"; rootKey?: string } = {},
 ): Promise<ProposeResult> {
   const rel = cleanRel(input.path);
   if (!rel) throw new Error("A file path is required.");
