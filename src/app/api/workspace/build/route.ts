@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { bad, json, wrap } from "@/lib/api";
-import { runInRootKind, safe } from "@/lib/workspace";
-import { getProject, projectDir } from "@/lib/projects";
-import { sessionRoot } from "@/lib/session-workspace";
+import { runInRootKind, runCommand } from "@/lib/workspace";
+import { getProject, projectKey } from "@/lib/projects";
+import { sessionRootKey } from "@/lib/session-workspace";
+import { getStore, fsDirFor } from "@/lib/ws-store";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -13,25 +14,27 @@ export const maxDuration = 60;
  *
  * The preview panel needs a built page before it can show anything, so this runs the
  * project's own build script – the same `npm run build` a developer would type.
+ *
+ * A build needs a real folder and a real Node installation, so it only works on a
+ * self-hosted install. Everywhere else the panel says so rather than pretending.
  */
 
-function resolveRoot(kind: string, id: string): string | null {
+async function resolveRoot(kind: string, id: string): Promise<{ key: string; dir: string } | null> {
   if (!id) return null;
   if (kind === "session") {
-    try {
-      return sessionRoot(id);
-    } catch {
-      return null;
-    }
+    return { key: sessionRootKey(id), dir: fsDirFor(sessionRootKey(id)) };
   }
-  const p = getProject(id);
-  return p ? projectDir(p.id, p.kind) : null;
+  const p = await getProject(id);
+  if (!p) return null;
+  return { key: projectKey(p.id, p.kind), dir: p.path };
 }
 
 /** The build command a project declares, if it declares one. */
-export function buildCommand(root: string): { command: string; script: string } | null {
+async function buildCommand(rootKey: string): Promise<{ command: string; script: string } | null> {
   try {
-    const pkg = JSON.parse(fs.readFileSync(safe("package.json"), "utf8"));
+    const buf = await getStore().read(rootKey, "package.json");
+    if (!buf) return null;
+    const pkg = JSON.parse(buf.toString("utf8"));
     const scripts = pkg.scripts ?? {};
     const script = ["build", "compile", "generate"].find((s) => typeof scripts[s] === "string");
     if (!script) return null;
@@ -48,10 +51,10 @@ export const POST = wrap(async (req) => {
   const b = await req.json();
   const kind = String(b.kind ?? "project");
   const id = String(b.id ?? "");
-  const root = resolveRoot(kind, id);
+  const root = await resolveRoot(kind, id);
   if (!root) return bad("That folder no longer exists.");
 
-  const found = runInRootKind(root, kind === "session" ? "session" : "project", () => buildCommand(root));
+  const found = await buildCommand(root.key);
   if (!found) {
     return json({
       ok: true,
@@ -61,32 +64,32 @@ export const POST = wrap(async (req) => {
     });
   }
 
-  const { runCommand } = await import("@/lib/workspace");
-  const r = await runInRootKind(root, kind === "session" ? "session" : "project", () =>
-    runCommand(found.command, { timeoutSec: 50 }),
-  );
+  // A build needs a real folder on disk.
+  if (!root.dir || !fs.existsSync(root.dir)) {
+    return json({
+      ok: false,
+      command: found.command,
+      message:
+        "Building needs the project on this machine. Run Aethryn yourself (npm run build && npm start) to build and preview it there.",
+      output: "",
+    });
+  }
+
+  const r = await runInRootKind(root.dir, "project", () => runCommand(found.command, { timeoutSec: 50 }));
 
   // Work out whether something was produced that the preview can show.
-  const produced: string[] = [];
-  for (const d of OUTPUT_DIRS) {
-    try {
-      const abs = path.join(root, d);
-      if (!fs.existsSync(abs)) continue;
-      const hasIndex = ["index.html", "index.htm"].some((f) => fs.existsSync(path.join(abs, f)));
-      if (hasIndex) produced.push(d);
-    } catch {
-      /* ignore a folder we cannot read */
-    }
-  }
+  const store = getStore();
   let entry = "";
-  for (const d of produced) {
-    const idx = ["index.html", "index.htm"].find((f) => fs.existsSync(path.join(root, d, f)));
-    if (idx) {
-      entry = `${d}/${idx}`;
-      break;
+  for (const d of OUTPUT_DIRS) {
+    for (const name of ["index.html", "index.htm"]) {
+      if (await store.exists(root.key, `${d}/${name}`)) {
+        entry = `${d}/${name}`;
+        break;
+      }
     }
+    if (entry) break;
   }
-  if (!entry && fs.existsSync(path.join(root, "index.html"))) entry = "index.html";
+  if (!entry && (await store.exists(root.key, "index.html"))) entry = "index.html";
 
   return json({
     ok: r.code === 0,

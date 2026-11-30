@@ -54,5 +54,16 @@ export const INLINE_MIGRATIONS: InlineMigration[] = [
       "CREATE UNIQUE INDEX \"key_usage_idx\" ON \"key_usage\" USING btree (\"key_id\",\"day\");",
       "CREATE UNIQUE INDEX \"provider_health_idx\" ON \"provider_health\" USING btree (\"provider_id\");"
     ]
+  },
+  {
+    "tag": "0002_workspace_store",
+    "when": 1796037013869,
+    "hash": "f916d21ad888207e50bc0df9c7c73dcd66f1c24ca16e8a4506c04efc7c75508d",
+    "statements": [
+      "CREATE TABLE \"workspace_files\" (\n\t\"id\" serial PRIMARY KEY NOT NULL,\n\t\"root\" text NOT NULL,\n\t\"path\" text NOT NULL,\n\t\"content\" text DEFAULT '' NOT NULL,\n\t\"encoding\" text DEFAULT 'utf8' NOT NULL,\n\t\"size\" integer DEFAULT 0 NOT NULL,\n\t\"mtime\" timestamp DEFAULT now() NOT NULL\n);",
+      "CREATE TABLE \"workspace_projects\" (\n\t\"id\" text PRIMARY KEY NOT NULL,\n\t\"name\" text DEFAULT '' NOT NULL,\n\t\"kind\" text DEFAULT 'chat' NOT NULL,\n\t\"description\" text DEFAULT '' NOT NULL,\n\t\"session_id\" text DEFAULT '' NOT NULL,\n\t\"created_at\" timestamp DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp DEFAULT now() NOT NULL\n);",
+      "CREATE UNIQUE INDEX \"workspace_files_root_path_idx\" ON \"workspace_files\" USING btree (\"root\",\"path\");",
+      "CREATE INDEX \"workspace_projects_updated_idx\" ON \"workspace_projects\" USING btree (\"updated_at\");"
+    ]
   }
 ];

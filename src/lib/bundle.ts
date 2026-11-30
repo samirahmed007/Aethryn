@@ -1,6 +1,5 @@
-import fs from "node:fs";
-import path from "node:path";
-import { safe, mimeFor } from "./workspace";
+import { getStore, type WorkspaceStore } from "./ws-store";
+import { mimeFor } from "./workspace";
 
 /**
  * Static bundling.
@@ -14,16 +13,6 @@ import { safe, mimeFor } from "./workspace";
  */
 
 const MAX_INLINE = 4 * 1024 * 1024;
-
-function readIfSmall(abs: string): Buffer | null {
-  try {
-    const st = fs.statSync(abs);
-    if (!st.isFile() || st.size > MAX_INLINE) return null;
-    return fs.readFileSync(abs);
-  } catch {
-    return null;
-  }
-}
 
 const MIME_EXT: Record<string, string> = {
   css: "text/css",
@@ -43,13 +32,7 @@ const MIME_EXT: Record<string, string> = {
   otf: "font/otf",
 };
 
-function dataUri(abs: string, mime: string): string | null {
-  const buf = readIfSmall(abs);
-  if (!buf) return null;
-  return `data:${mime};base64,${buf.toString("base64")}`;
-}
-
-/** The file the preview should open for a project directory. */
+/** The file the preview should open for a project, in the order they are looked for. */
 export const ENTRY_CANDIDATES = [
   "index.html",
   "dist/index.html",
@@ -59,84 +42,134 @@ export const ENTRY_CANDIDATES = [
   "src/index.html",
 ];
 
-export function findEntry(dir: string): string | null {
-  for (const c of ENTRY_CANDIDATES) {
-    try {
-      if (fs.existsSync(path.join(dir, c)) && fs.statSync(path.join(dir, c)).isFile()) return c;
-    } catch {
-      /* keep looking */
-    }
+/** Find the entry page among a list of file paths. */
+export function findEntry(paths: string[]): string | null {
+  const set = new Set(paths);
+  for (const c of ENTRY_CANDIDATES) if (set.has(c)) return c;
+  return paths.find((p) => p.endsWith(".html")) ?? null;
+}
+
+/** Resolve a relative reference against the folder of the page that uses it. */
+function resolveRef(baseDir: string, ref: string): string {
+  const clean = ref.split("?")[0].split("#")[0];
+  if (!clean) return "";
+  if (clean.startsWith("/")) return clean.replace(/^\/+/, "");
+  const parts = baseDir ? baseDir.split("/").filter(Boolean) : [];
+  for (const seg of clean.split("/")) {
+    if (seg === "." || seg === "") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
   }
-  return null;
+  return parts.join("/");
+}
+
+/** Read an attribute value, quoted or not. */
+function attr(tag: string, name: string): string | undefined {
+  // The backslashes have to survive the template literal, otherwise `\s` collapses to `s`.
+  const re = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const m = tag.match(re);
+  if (!m) return undefined;
+  return (m[1] ?? m[2] ?? m[3] ?? "").trim() || undefined;
 }
 
 /**
  * Inline everything a page needs so it can be opened on its own.
  *
- * Returns the rewritten HTML. Local references that cannot be inlined are left untouched.
+ * Works against the workspace store, so it behaves the same whether the files are on disk or
+ * in the database.
  */
-export function inlineHtml(root: string, entryRel: string): string {
-  const abs = safe(entryRel);
-  let html = fs.readFileSync(abs, "utf8");
-  const baseDir = path.dirname(abs);
+export async function inlineFromStore(rootKey: string, entryRel: string, store: WorkspaceStore = getStore()): Promise<string> {
+  const raw = await store.read(rootKey, entryRel);
+  if (!raw) throw new Error(`'${entryRel}' does not exist.`);
+  let html = raw.toString("utf8");
+  const baseDir = entryRel.includes("/") ? entryRel.slice(0, entryRel.lastIndexOf("/")) : "";
+
+  // Every replacement is asynchronous, so each one leaves a placeholder behind and the
+  // promises are resolved together at the end.
+  const pending: Promise<string | null>[] = [];
+  let out = html;
 
   // Stylesheets.
-  html = html.replace(/<link\b[^>]*rel=["']?stylesheet["']?[^>]*>/gi, (tag) => {
-    const href = tag.match(/href=["']([^"']+)["']/i)?.[1];
+  out = out.replace(/<link\b[^>]*rel=["']?stylesheet["']?[^>]*>/gi, (tag) => {
+    const href = attr(tag, "href");
     if (!href || /^(https?:)?\/\//i.test(href) || href.startsWith("data:")) return tag;
-    const target = path.resolve(baseDir, href);
-    const buf = readIfSmall(target);
-    if (!buf) return tag;
-    return `<style data-inlined-from="${href}">\n${buf.toString("utf8")}\n</style>`;
+    const target = resolveRef(baseDir, href);
+    if (!target) return tag;
+    pending.push(
+      store
+        .read(rootKey, target)
+        .then((buf) => {
+          if (!buf || buf.length > MAX_INLINE) return null;
+          return `<style data-inlined-from="${href}">\n${buf.toString("utf8")}\n</style>`;
+        })
+        .catch(() => null),
+    );
+    return `<!--inline:${pending.length - 1}-->`;
   });
 
-  // Fonts and other binary assets referenced from CSS are not inlined – browsers resolve them
-  // relative to the document, which keeps the export honest.
-
   // Scripts.
-  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (tag, attrs: string, body: string) => {
-    const src = attrs.match(/src=["']([^"']+)["']/i)?.[1];
+  const scriptPending: Promise<string | null>[] = [];
+  out = out.replace(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi, (tag, attrs: string) => {
+    const src = attr(attrs, "src");
     if (!src || /^(https?:)?\/\//i.test(src) || src.startsWith("data:")) return tag;
-    if (!/<script\b[^>]*\bsrc=/i.test(tag)) return tag; // inline script – leave as it is
-    const target = path.resolve(baseDir, src);
-    const buf = readIfSmall(target);
-    if (!buf) return tag;
-    return `<script data-inlined-from="${src}">\n${buf.toString("utf8")}\n</script>`;
+    const target = resolveRef(baseDir, src);
+    if (!target) return tag;
+    scriptPending.push(
+      store
+        .read(rootKey, target)
+        .then((buf) => {
+          if (!buf || buf.length > MAX_INLINE) return null;
+          return `<script data-inlined-from="${src}">\n${buf.toString("utf8")}\n</script>`;
+        })
+        .catch(() => null),
+    );
+    return `<!--inline-script:${scriptPending.length - 1}-->`;
   });
 
   // Images.
-  html = html.replace(/(src|href)=["']([^"']+)["']/gi, (tag, attr: string, url: string) => {
+  const imagePending: Promise<string | null>[] = [];
+  out = out.replace(/(src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (tag, which: string, dq: string | undefined, sq: string | undefined, bare: string | undefined) => {
+    const url = (dq ?? sq ?? bare ?? "").trim();
+    if (!url) return tag;
     if (/^(https?:|data:|#|mailto:|tel:|blob:|\/\/)/i.test(url)) return tag;
     const ext = url.split("?")[0].split("#")[0].split(".").pop()?.toLowerCase() ?? "";
     if (!MIME_EXT[ext] || !MIME_EXT[ext].startsWith("image/")) return tag;
-    const target = path.resolve(baseDir, url.split("?")[0].split("#")[0]);
-    const uri = dataUri(target, mimeFor(target));
-    if (!uri) return tag;
-    return `${attr}="${uri}"`;
+    const target = resolveRef(baseDir, url);
+    if (!target) return tag;
+    imagePending.push(
+      store
+        .read(rootKey, target)
+        .then((buf) => {
+          if (!buf || buf.length > MAX_INLINE) return null;
+          return `${which}="data:${mimeFor(target)};base64,${buf.toString("base64")}"`;
+        })
+        .catch(() => null),
+    );
+    return `<!--inline-img:${imagePending.length - 1}-->`;
   });
 
-  return html;
+  // Resolve every placeholder.
+  const all = [...pending, ...scriptPending, ...imagePending];
+  const resolved = await Promise.all(all);
+  let result = out;
+  result = result.replace(/<!--inline:(\d+)-->/g, (_m, i) => resolved[Number(i)] ?? "");
+  result = result.replace(/<!--inline-script:(\d+)-->/g, (_m, i) => resolved[pending.length + Number(i)] ?? "");
+  result = result.replace(/<!--inline-img:(\d+)-->/g, (_m, i) => resolved[pending.length + scriptPending.length + Number(i)] ?? "");
+  return result;
 }
 
-/** Copy a project into a single-file HTML document plus any files that could not be inlined. */
-export function buildStaticBundle(root: string): { html: string; entry: string; assets: string[] } {
-  const entry = findEntry(root);
-  if (!entry) throw new Error("No HTML entry point was found (index.html).");
-  const html = inlineHtml(root, entry);
-  const abs = safe(entry);
-  const baseDir = path.dirname(abs);
-  // Anything still referenced relatively has to travel with the bundle.
-  const assets: string[] = [];
-  const re = /(?:src|href)=["']([^"']+)["']/gi;
+/** The files a bundle still refers to and therefore has to travel with. */
+export async function bundleAssets(rootKey: string, entryRel: string, html: string, store: WorkspaceStore = getStore()): Promise<string[]> {
+  const baseDir = entryRel.includes("/") ? entryRel.slice(0, entryRel.lastIndexOf("/")) : "";
+  const out: string[] = [];
+  const re = /(?:src|href)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html))) {
-    const url = m[1];
+    const url = (m[1] ?? m[2] ?? m[3] ?? "").trim();
     if (/^(https?:|data:|#|mailto:|tel:|blob:|\/\/)/i.test(url)) continue;
-    const target = path.resolve(baseDir, url.split("?")[0].split("#")[0]);
-    if (!target.startsWith(root)) continue;
-    const rel = path.relative(root, target).split(path.sep).join("/");
-    if (!rel || assets.includes(rel)) continue;
-    if (fs.existsSync(target)) assets.push(rel);
+    const target = resolveRef(baseDir, url);
+    if (!target || out.includes(target)) continue;
+    if (await store.exists(rootKey, target)) out.push(target);
   }
-  return { html, entry, assets };
+  return out;
 }

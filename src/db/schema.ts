@@ -260,3 +260,42 @@ export const mediaItems = pgTable(
   },
   (t) => [index("media_created_idx").on(t.createdAt)],
 );
+
+/**
+ * Workspace projects and their files.
+ *
+ * On a self-hosted install the files live on disk. On a serverless platform the deployment
+ * directory is read-only and every function runs in its own instance, so the workspace is kept
+ * in the database instead – durable, and shared between the routes that need it.
+ */
+
+export const workspaceProjects = pgTable(
+  "workspace_projects",
+  {
+    id: text("id").primaryKey(),
+    name: text("name").notNull().default(""),
+    kind: text("kind").notNull().default("chat"), // chat | manual | media
+    description: text("description").notNull().default(""),
+    sessionId: text("session_id").notNull().default(""),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("workspace_projects_updated_idx").on(t.updatedAt)],
+);
+
+export const workspaceFiles = pgTable(
+  "workspace_files",
+  {
+    id: serial("id").primaryKey(),
+    /** "project:<id>", "session:<key>" or "media:<id>". */
+    root: text("root").notNull(),
+    /** The path inside the root, always with forward slashes. */
+    path: text("path").notNull(),
+    content: text("content").notNull().default(""),
+    /** "utf8" or "base64" – binary files are stored base64 encoded. */
+    encoding: text("encoding").notNull().default("utf8"),
+    size: integer("size").notNull().default(0),
+    mtime: timestamp("mtime").notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("workspace_files_root_path_idx").on(t.root, t.path)],
+);

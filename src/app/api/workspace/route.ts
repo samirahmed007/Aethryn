@@ -24,8 +24,8 @@ export const GET = wrap(async (req) => {
     return json({ path: p, ...r });
   }
   if (action === "processes") return json(bgList().map((x) => ({ ...x, ...bgLog(x.id, 2000) })));
-  if (action === "projects") return json({ projects: listProjects(), root: storageBase(), ephemeral: workspaceIsEphemeral() });
-  return json({ root: ws.WS_ROOT, tree: ws.tree(p, 4), projects: listProjects(), ephemeral: workspaceIsEphemeral() });
+  if (action === "projects") return json({ projects: await listProjects(), root: storageBase(), ephemeral: workspaceIsEphemeral() });
+  return json({ root: ws.WS_ROOT, tree: await ws.treeIn(p, 4), projects: await listProjects(), ephemeral: workspaceIsEphemeral() });
 });
 
 export const POST = wrap(async (req) => {

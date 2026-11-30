@@ -28,8 +28,8 @@ export const GET = wrap<{ id: string }>(async (_req, { id }) => {
       session: id,
       root: sessionRoot(id),
       ephemeral: sessionsAreEphemeral(),
-      files: listSessionFiles(id),
-      patches: listPatches(id).map((p) => ({
+      files: await listSessionFiles(id),
+      patches: (await listPatches(id)).map((p) => ({
         id: p.id,
         path: p.path,
         kind: p.kind,
@@ -52,12 +52,12 @@ export const POST = wrap<{ id: string }>(async (req, { id }) => {
   try {
     switch (b.action) {
       case "read": {
-        const r = readSessionFile(id, String(b.path ?? ""));
+        const r = await readSessionFile(id, String(b.path ?? ""));
         return json({ ok: true, path: b.path, ...r });
       }
 
       case "write": {
-        const size = saveSessionFile(id, String(b.path ?? ""), String(b.content ?? ""), !!b.append);
+        const size = await saveSessionFile(id, String(b.path ?? ""), String(b.content ?? ""), !!b.append);
         return json({ ok: true, path: b.path, size });
       }
 
@@ -65,7 +65,7 @@ export const POST = wrap<{ id: string }>(async (req, { id }) => {
         const edits = Array.isArray(b.edits)
           ? b.edits.map((e: any) => ({ find: String(e.find ?? ""), replace: String(e.replace ?? ""), all: !!e.all }))
           : undefined;
-        const { patch } = proposePatch(id, {
+        const { patch } = await proposePatch(id, {
           path: String(b.path ?? ""),
           reason: b.reason ? String(b.reason) : "",
           edits,
@@ -92,13 +92,13 @@ export const POST = wrap<{ id: string }>(async (req, { id }) => {
       }
 
       case "apply": {
-        const r = applyPatch(id, String(b.id ?? ""));
+        const r = await applyPatch(id, String(b.id ?? ""));
         if (r.ok) await addLog("success", "workspace", r.message);
         return json(r);
       }
 
       case "reject": {
-        const r = rejectPatch(id, String(b.id ?? ""));
+        const r = await rejectPatch(id, String(b.id ?? ""));
         await addLog("info", "workspace", r.message);
         return json(r);
       }

@@ -18,17 +18,27 @@ export { WS_ROOT };
  * sandboxed session root only ever resolves relative paths.
  */
 export type RootKind = "session" | "project" | "local" | "workspace";
-type RootScope = { root: string; kind: RootKind };
+type RootScope = { root: string; kind: RootKind; key: string };
 const rootStore = new AsyncLocalStorage<RootScope>();
 
 /** Run `fn` with every workspace operation rooted at `root`. */
 export function runInRoot<T>(root: string, fn: () => T): T {
-  return rootStore.run({ root, kind: "session" }, fn);
+  return rootStore.run({ root, kind: "session", key: "" }, fn);
 }
 
 /** Run `fn` with every workspace operation rooted at `root` and tagged with a kind. */
 export function runInRootKind<T>(root: string, kind: RootKind, fn: () => T): T {
-  return rootStore.run({ root, kind }, fn);
+  return rootStore.run({ root, kind, key: "" }, fn);
+}
+
+/**
+ * Run `fn` with every workspace operation rooted at `root` and tied to a store key.
+ *
+ * The key is what identifies the folder in the workspace store, so the file tools work the
+ * same whether the files live on disk or in the database.
+ */
+export function runInStore<T>(root: string, key: string, kind: RootKind, fn: () => T): T {
+  return rootStore.run({ root, kind, key }, fn);
 }
 
 /** The root in effect for the current async context. */
@@ -39,6 +49,11 @@ export function currentRoot(): string {
 /** The kind of the root in effect for the current async context. */
 export function currentRootKind(): RootKind {
   return rootStore.getStore()?.kind ?? "workspace";
+}
+
+/** The store key in effect for the current async context, if any. */
+export function currentStoreKey(): string {
+  return rootStore.getStore()?.key ?? "";
 }
 
 export function ensureRoot(root = currentRoot()) {
@@ -255,4 +270,83 @@ export function mimeFor(name: string) {
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   };
   return m[ext] ?? "application/octet-stream";
+}
+
+/* -------------------------------------------------------------------------- */
+/*                     store-backed file operations                             */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * The file operations the agent and the interface use, on top of the workspace store.
+ *
+ * When the current context is tied to a store key the files are read from and written to the
+ * workspace store – on disk for a self-hosted install, in the database on a serverless
+ * platform. Otherwise they fall back to the plain folder on disk.
+ */
+
+async function storeScope() {
+  const key = currentStoreKey();
+  return key ? key : null;
+}
+
+export async function readFileIn(rel: string, maxBytes = 5_000_000): Promise<{ binary: boolean; size: number; text: string; truncated?: boolean }> {
+  const key = await storeScope();
+  if (key) {
+    const { getStore, cleanRel } = await import("./ws-store");
+    const buf = await getStore().read(key, cleanRel(rel));
+    if (!buf) throw new Error(`'${rel}' does not exist.`);
+    if (isBinary(buf)) return { binary: true as const, size: buf.length, text: "" };
+    return { binary: false as const, size: buf.length, text: buf.subarray(0, maxBytes).toString("utf8"), truncated: buf.length > maxBytes };
+  }
+  return readText(rel, maxBytes);
+}
+
+export async function writeFileIn(rel: string, content: string | Buffer, append = false): Promise<number> {
+  const key = await storeScope();
+  if (key) {
+    const { getStore, cleanRel } = await import("./ws-store");
+    return getStore().write(key, cleanRel(rel), content, append);
+  }
+  return writeFile(rel, content, append);
+}
+
+export async function removePathIn(rel: string): Promise<void> {
+  const key = await storeScope();
+  if (key) {
+    const { getStore, cleanRel } = await import("./ws-store");
+    await getStore().remove(key, cleanRel(rel));
+    return;
+  }
+  removePath(rel);
+}
+
+export async function movePathIn(from: string, to: string): Promise<void> {
+  const key = await storeScope();
+  if (key) {
+    const { getStore, cleanRel } = await import("./ws-store");
+    await getStore().move(key, cleanRel(from), cleanRel(to));
+    return;
+  }
+  movePath(from, to);
+}
+
+export async function mkdirIn(rel: string): Promise<void> {
+  const key = await storeScope();
+  if (key) {
+    const { getStore, cleanRel } = await import("./ws-store");
+    await getStore().mkdir(key, cleanRel(rel));
+    return;
+  }
+  mkdir(rel);
+}
+
+export async function treeIn(rel = "", depth = 4): Promise<TreeNode[]> {
+  const key = await storeScope();
+  if (key) {
+    const { getStore, buildTree } = await import("./ws-store");
+    const entries = await getStore().list(key);
+    const all = buildTree(entries);
+    return rel ? all.filter((n) => n.path.startsWith(rel)) : all;
+  }
+  return tree(rel, depth);
 }

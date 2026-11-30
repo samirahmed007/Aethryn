@@ -1,9 +1,7 @@
-import fs from "node:fs";
-import path from "node:path";
 import { json, bad, wrap } from "@/lib/api";
-import { writeFile, runInRoot, runInRootKind, WS_ROOT } from "@/lib/workspace";
-import { sessionRoot } from "@/lib/session-workspace";
-import { getProject, projectDir } from "@/lib/projects";
+import { getProject, projectKey } from "@/lib/projects";
+import { sessionRootKey } from "@/lib/session-workspace";
+import { getStore, cleanRel } from "@/lib/ws-store";
 
 export const dynamic = "force-dynamic";
 
@@ -18,34 +16,29 @@ export const POST = wrap(async (req) => {
   const session = u.searchParams.get("session");
   const project = u.searchParams.get("project");
 
-  let root = WS_ROOT;
-  let kind: "session" | "project" = "project";
+  let key: string | null = null;
   if (session) {
-    root = sessionRoot(session);
-    kind = "session";
+    key = sessionRootKey(session);
   } else if (project) {
-    const p = getProject(project);
+    const p = await getProject(project);
     if (!p) return bad("That project no longer exists.");
-    root = projectDir(p.id, p.kind);
+    key = projectKey(p.id, p.kind);
   }
+  if (!key) return bad("Choose a project or a session to upload into.");
 
   const form = await req.formData();
   const dir = String(form.get("dir") ?? "").replace(/^\/+|\.\.+/g, "");
   const out: { name: string; path: string; size: number }[] = [];
+  const store = getStore();
 
-  await runInRootKind(root, kind, async () => {
-    for (const f of form.getAll("files")) {
-      if (!(f instanceof File)) continue;
-      const rel = path
-        .join(dir, (form.get("keepPath") === "1" && f.name.includes("/") ? f.name : f.name))
-        .split(path.sep)
-        .join("/")
-        .replace(/\/+/g, "/");
-      const buf = Buffer.from(await f.arrayBuffer());
-      const size = writeFile(rel, buf);
-      out.push({ name: f.name, path: rel, size });
-    }
-  });
+  for (const f of form.getAll("files")) {
+    if (!(f instanceof File)) continue;
+    const rel = cleanRel(`${dir}/${f.name}`);
+    if (!rel) continue;
+    const buf = Buffer.from(await f.arrayBuffer());
+    const size = await store.write(key, rel, buf);
+    out.push({ name: f.name, path: rel, size });
+  }
 
   if (!out.length) return bad("No files received.");
   return json({ files: out });

@@ -450,7 +450,7 @@ async function runJob(id: string, kind: Kind, requested: string, params: MediaPa
           try {
             const { projectDir } = await import("./projects");
             const { getProject } = await import("./projects");
-            const col = getProject(collection);
+            const col = await getProject(collection);
             if (col) {
               const dir = projectDir(col.id, "media");
               fs.mkdirSync(dir, { recursive: true });

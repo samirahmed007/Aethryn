@@ -35,6 +35,14 @@ export type AgentContext = {
   root?: string;
   /** Whether the root is the chat sandbox or a folder on the machine. */
   rootKind?: "session" | "local";
+  /**
+   * The workspace store key for the root.
+   *
+   * When the deployment keeps its workspace in the database, the file tools read and write
+   * through the store instead of the folder on disk – so a file the agent writes in one
+   * request is still there in the next one.
+   */
+  rootKey?: string;
   /** The chat session id – required for patch proposals. */
   sessionId?: string;
 };
@@ -76,7 +84,10 @@ function renderTree(nodes: ws.TreeNode[], indent = ""): string {
 export async function executeTool(name: string, a: Record<string, any>, ctx: AgentContext): Promise<ToolResult> {
   // Run the tool inside the session workspace when one is active. The AsyncLocalStorage scope
   // keeps every relative path inside the tool rooted at the session directory.
-  if (ctx.root) return ws.runInRootKind(ctx.root, ctx.rootKind ?? "session", () => runTool(name, a, ctx));
+  if (ctx.root) {
+    const key = ctx.rootKey ?? "";
+    return ws.runInStore(ctx.root, key, ctx.rootKind ?? "session", () => runTool(name, a, ctx));
+  }
   return runTool(name, a, ctx);
 }
 
@@ -94,12 +105,12 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
       }
 
       case "list_files": {
-        const t = ws.tree(a.path ?? "", Math.min(Number(a.depth) || 3, 8));
+        const t = await ws.treeIn(a.path ?? "", Math.min(Number(a.depth) || 3, 8));
         return { ok: true, output: t.length ? renderTree(t) : "(empty)" };
       }
 
       case "read_file": {
-        const r = ws.readText(String(a.path));
+        const r = await ws.readFileIn(String(a.path));
         if (r.binary) return { ok: true, output: `Binary file (${r.size} bytes) – cannot display.` };
         let text = r.text;
         if (a.start_line || a.end_line) {
@@ -112,17 +123,17 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
       }
 
       case "write_file": {
-        const size = ws.writeFile(String(a.path), String(a.content ?? ""), !!a.append);
+        const size = await ws.writeFileIn(String(a.path), String(a.content ?? ""), !!a.append);
         return { ok: true, output: `${a.append ? "Appended to" : "Wrote"} ${a.path} (${size} bytes total).` };
       }
 
       case "edit_file": {
-        const r = ws.readText(String(a.path));
+        const r = await ws.readFileIn(String(a.path));
         if (r.binary) throw new Error("Cannot edit a binary file.");
         const find = String(a.find);
         if (!r.text.includes(find)) throw new Error("'find' text not found. Read the file again and copy the exact text.");
         const out = a.all ? r.text.split(find).join(String(a.replace)) : r.text.replace(find, () => String(a.replace));
-        ws.writeFile(String(a.path), out);
+        await ws.writeFileIn(String(a.path), out);
         return { ok: true, output: `Edited ${a.path}.` };
       }
 
@@ -134,14 +145,14 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
         const edits = Array.isArray(a.edits)
           ? a.edits.map((e: any) => ({ find: String(e.find ?? ""), replace: String(e.replace ?? ""), all: !!e.all }))
           : undefined;
-        const { patch } = proposePatch(ctx.sessionId, {
+        const { patch } = await proposePatch(ctx.sessionId, {
           path: String(a.path ?? ""),
           reason: a.reason ? String(a.reason) : "",
           edits,
           diff: typeof a.diff === "string" ? a.diff : undefined,
           content: typeof a.content === "string" ? a.content : undefined,
           kind: a.kind === "delete" ? "delete" : a.kind === "create" ? "create" : undefined,
-        }, { root: ctx.root, kind: ctx.rootKind });
+        }, { root: ctx.root, kind: ctx.rootKind, rootKey: ctx.rootKey });
         ctx.emit({ t: "patch", patch: { id: patch.id, path: patch.path, kind: patch.kind, title: patch.title, reason: patch.reason, diff: patch.diff, added: patch.added, removed: patch.removed } });
         return {
           ok: true,
@@ -150,11 +161,11 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
       }
 
       case "delete_path":
-        ws.removePath(String(a.path));
+        await ws.removePathIn(String(a.path));
         return { ok: true, output: `Deleted ${a.path}.` };
 
       case "move_path":
-        ws.movePath(String(a.from), String(a.to));
+        await ws.movePathIn(String(a.from), String(a.to));
         return { ok: true, output: `Moved ${a.from} → ${a.to}.` };
 
       case "grep_files": {
@@ -223,8 +234,8 @@ async function runTool(name: string, a: Record<string, any>, ctx: AgentContext):
         const row = await awaitJob(id, 10 * 60_000);
         if (row.status !== "done") throw new Error(row.error || "Image generation failed.");
         const name = String(a.filename || `images/${id.slice(0, 8)}.${row.file.split(".").pop()}`);
-        ws.writeFile(name, fs.readFileSync(path.join(MEDIA_DIR, row.file)));
-        const f = { path: name, name: path.basename(name), size: fs.statSync(ws.safe(name)).size };
+        await ws.writeFileIn(name, fs.readFileSync(path.join(MEDIA_DIR, row.file)));
+        const f = { path: name, name: path.basename(name), size: (await ws.readFileIn(name)).size };
         ctx.emit({ t: "file", ...f });
         return { ok: true, output: `Image saved to ${name} (generated by ${row.provider} · ${row.model}).`, files: [f] };
       }

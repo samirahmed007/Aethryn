@@ -201,7 +201,8 @@ export function WorkspaceDock({
         const fd = new FormData();
         fd.set("dir", "");
         for (const f of files) fd.append("files", f);
-        await api(`/api/workspace/upload?session=${encodeURIComponent(root.id)}`, { method: "POST", body: fd });
+        const target = root.kind === "project" ? `project=${encodeURIComponent(root.id)}` : `session=${encodeURIComponent(root.id)}`;
+        await api(`/api/workspace/upload?${target}`, { method: "POST", body: fd });
         await loadTree();
         say(`Uploaded ${files.length} file${files.length > 1 ? "s" : ""}`, "ok");
       } catch (e) {
@@ -549,7 +550,7 @@ function TerminalPane({ root, onToast }: { root: DockRoot; onToast: (m: string, 
 /* -------------------------------------------------------------------------- */
 
 type PublishTarget = { id: string; label: string; hint: string; needsCli: string };
-type PublishState = { ok: boolean; target: string; url?: string | null; message?: string; output?: string; command?: string; exitCode?: number };
+type PublishState = { ok: boolean; target: string; url?: string | null; message?: string; output?: string; command?: string; exitCode?: number; file?: string; download?: string; size?: number };
 
 function PublishPane({ root, onToast }: { root: DockRoot; onToast: (m: string, k?: "ok" | "err" | "info") => void }) {
   const [targets, setTargets] = useState<PublishTarget[]>([]);
@@ -647,6 +648,19 @@ function PublishPane({ root, onToast }: { root: DockRoot; onToast: (m: string, k
 
       {state?.message && !state.url && (
         <div className={cx("mt-3 rounded-xl border p-3 text-[12.5px] leading-relaxed", state.ok ? "border-accent/40 bg-accent/10 text-accent2" : "border-danger/40 bg-danger/10 text-danger")}>{state.message}</div>
+      )}
+
+      {state?.download && (
+        <div className="mt-3 rounded-xl border border-line bg-panel2 p-3">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-faint">Bundle</div>
+          <div className="mt-1 text-[12.5px] text-muted">
+            <code className="font-mono text-fg">{state.file}</code>{" "}
+            {state.size ? `· ${(state.size / 1024).toFixed(1)} kB` : ""}
+          </div>
+          <a className="btn btn-sm mt-2" href={state.download} download>
+            <Download size={12} /> Download
+          </a>
+        </div>
       )}
 
       {state?.command && (

@@ -1,8 +1,7 @@
-import fs from "node:fs";
-import path from "node:path";
+import { getProject, projectKey } from "@/lib/projects";
+import { sessionRootKey } from "@/lib/session-workspace";
+import { getStore, cleanRel } from "@/lib/ws-store";
 import { mimeFor } from "@/lib/workspace";
-import { getProject, projectDir } from "@/lib/projects";
-import { sessionRoot } from "@/lib/session-workspace";
 import { wrap } from "@/lib/api";
 
 export const dynamic = "force-dynamic";
@@ -15,49 +14,26 @@ export const dynamic = "force-dynamic";
  * HTML gets a `<base>` element so relative links keep working.
  */
 
-function resolveRoot(kind: string, id: string): string | null {
+async function resolveRootKey(kind: string, id: string): Promise<string | null> {
   if (!id) return null;
-  if (kind === "session") {
-    try {
-      return sessionRoot(id);
-    } catch {
-      return null;
-    }
-  }
-  const p = getProject(id);
-  return p ? projectDir(p.id, p.kind) : null;
-}
-
-/** Make sure a path stays inside the folder the preview is allowed to show. */
-function within(root: string, rel: string): string | null {
-  const abs = path.resolve(root, rel);
-  if (abs !== root && !abs.startsWith(root + path.sep)) return null;
-  return abs;
+  if (kind === "session") return sessionRootKey(id);
+  if (kind === "local") return `local:${id}`;
+  const p = await getProject(id);
+  return p ? projectKey(p.id, p.kind) : null;
 }
 
 export const GET = wrap(async (_req, params: { path?: string[] }) => {
   const parts = (params.path ?? []).map((p: string) => String(p));
   const kind = parts[0] ?? "project";
   const id = parts[1] ?? "";
-  const root = resolveRoot(kind, id);
-  if (!root) return new Response("Not found", { status: 404 });
+  const rootKey = await resolveRootKey(kind, id);
+  if (!rootKey) return new Response("Not found", { status: 404 });
 
-  const rel = parts.slice(2).join("/");
-  let abs = within(root, rel || "index.html");
-  if (!abs) return new Response("Forbidden", { status: 403 });
+  const rel = cleanRel(parts.slice(2).join("/")) || "index.html";
+  const buf = await getStore().read(rootKey, rel);
+  if (!buf) return new Response("Not found", { status: 404 });
 
-  // A directory resolves to its index page.
-  try {
-    if (fs.existsSync(abs) && fs.statSync(abs).isDirectory()) abs = path.join(abs, "index.html");
-  } catch {
-    /* fall through to the 404 below */
-  }
-  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-    return new Response("Not found", { status: 404 });
-  }
-
-  const buf = fs.readFileSync(abs);
-  const contentType = mimeFor(abs);
+  const contentType = mimeFor(rel);
 
   if (contentType === "text/html") {
     const base = `/api/preview/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/`;

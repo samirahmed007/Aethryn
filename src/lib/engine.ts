@@ -186,6 +186,10 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   const localRoot = local.enabled ? local.root : undefined;
   const workRoot = localRoot ?? sessionRoot;
   const workKind: "local" | "session" = localRoot ? "local" : "session";
+  // The store key of the working folder. A local folder keeps its plain files; a chat sandbox
+  // is addressed through the workspace store, so the files survive between requests even when
+  // the deployment has no writable disk.
+  const workKey = localRoot ? "" : req.sessionId ? `session:${req.sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}` : "";
 
   if (agent) {
     const a = await agentSystemPrompt(st, workRoot);
@@ -612,6 +616,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           todos,
           root: workRoot,
           rootKind: workKind,
+          rootKey: workKey,
           sessionId: req.sessionId,
         };
         const list = nativeCalls.length

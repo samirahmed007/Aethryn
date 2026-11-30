@@ -10,10 +10,10 @@ export const GET = wrap(async (req) => {
   const kind = u.searchParams.get("kind");
   const session = u.searchParams.get("session");
   if (session) {
-    const match = listProjects("chat").find((p) => p.sessionId === session) ?? null;
-    return json({ projects: listProjects(), project: match, ephemeral: workspaceIsEphemeral() });
+    const match = (await listProjects("chat")).find((p) => p.sessionId === session) ?? null;
+    return json({ projects: await listProjects(), project: match, ephemeral: workspaceIsEphemeral() });
   }
-  return json({ projects: listProjects(kind === "media" ? "media" : kind === "chat" ? "chat" : undefined), ephemeral: workspaceIsEphemeral() });
+  return json({ projects: await listProjects(kind === "media" ? "media" : kind === "chat" ? "chat" : undefined), ephemeral: workspaceIsEphemeral() });
 });
 
 export const POST = wrap(async (req) => {
@@ -23,7 +23,7 @@ export const POST = wrap(async (req) => {
   if (action === "create") {
     const name = String(b.name ?? "").trim();
     if (!name) return bad("A project name is required.");
-    return json({ project: createProject({ name, kind: b.kind === "media" ? "media" : "manual", description: b.description }) });
+    return json({ project: await createProject({ name, kind: b.kind === "media" ? "media" : "manual", description: b.description }) });
   }
 
   if (action === "save-files") {
@@ -35,7 +35,7 @@ export const POST = wrap(async (req) => {
       .map((f: any) => ({ path: String(f.path ?? "").trim(), content: String(f.content ?? "") }))
       .filter((f: { path: string }) => f.path && !f.path.includes(".."));
     if (!clean.length) return bad("There are no valid files to save.");
-    const { project, written } = saveFilesToProject(name, clean, {
+    const { project, written } = await saveFilesToProject(name, clean, {
       kind: "chat",
       sessionId: b.sessionId ? String(b.sessionId) : undefined,
       description: b.description ? String(b.description) : undefined,

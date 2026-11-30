@@ -15,6 +15,13 @@
       "when": 1795852589396,
       "tag": "0001_premium_features",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796037013869,
+      "tag": "0002_workspace_store",
+      "breakpoints": true
     }
   ]
 }

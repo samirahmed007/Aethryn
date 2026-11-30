@@ -17,7 +17,7 @@ agentic workflows with skills and sub-agents, live provider health, and hard cos
 | **Z.AI free tier** | `glm-4.7-flash`, `glm-4.5-flash`, `glm-4.6v-flash` — **$0 forever**, standard API + Coding Plan + Anthropic-compatible endpoints. |
 | **Agentic** | 29 skills with progressive disclosure, 6 sub-agents, 24 tools with permission tiers, plan → execute → verify loop, per-session sandboxes, optional local-machine access. |
 | **Patches** | Changing an existing file is a **proposal**: the agent submits a diff, you see it, you approve it. Nothing is written before you say yes. |
-| **Workspace** | A side panel with the live file tree, a real code editor, a live preview, the agent's terminal and a publish button. Named projects in the *Workspace* page, chat sandboxes in the *Playground*, media collections in *Media Studio*. |
+| **Workspace** | A side panel with the live file tree, a real code editor, a live preview, the agent's terminal and a publish button. Named projects in the *Workspace* page, chat sandboxes in the *Playground*, media collections in *Media Studio*. Files live on disk when you self-host and in the database when you deploy to a serverless platform — so they survive there too. |
 | **MCP** | Ten built-in MCP servers with one-click enable/disable, plus any custom HTTP or stdio server. MCP tools work in the **Playground** as well as in Agent mode. |
 | **Media** | Image and video endpoints are **auto-configured** per provider adapter; the studio fetches the live model catalogue and lists what each provider can actually do. |
 | **Gateway** | OpenAI-compatible *and* Anthropic-compatible APIs, scoped API keys, RPM/daily quotas, semantic response cache, per-request cost headers. |
@@ -180,6 +180,44 @@ edited, previewed and published, and it is what *Workspace* lists.
 
 Files that used to sit loose in the workspace root are moved into an *Imported files* project the
 first time the new layout is used, so nothing is lost.
+
+### Two storage back-ends, one workspace
+
+A serverless deployment has two problems: the application directory is read-only, and every
+route runs in its own instance, so a file written by one request would be invisible to the next.
+Aethryn solves both with a single storage interface that has two back-ends:
+
+| | Where the files live | When |
+|---|---|---|
+| **Files on disk** | `workspace/projects`, `workspace/sessions`, `workspace/media` | A self-hosted install. Fast, permanent, and directly explorable. |
+| **The database** | Two tables — `workspace_files` and `workspace_projects` | A serverless deployment (Vercel and friends). Durable, and shared between every route. |
+
+The choice is automatic, and everything above the storage layer — the file tree, the editor, the
+preview, patches, the agent's file tools, publishing — is written against the interface, so it
+behaves identically either way. Set `AETHRYN_WORKSPACE_STORE=db` to force the database
+back-end on a self-hosted install.
+
+Concretely: an agent that writes `hello.txt` during a chat run can still be read back by the
+preview route, the download route and the next request — on a platform where each of those is a
+different machine.
+
+### Publishing
+
+The **Publish** panel offers five routes, and it tells you honestly which ones this machine can
+actually perform:
+
+| Target | What it does | Needs |
+|---|---|---|
+| **Static bundle** | Inlines the stylesheet, the scripts and the images into one self-contained `index.bundled.html` that opens from disk, offline, with no server. The original page is left untouched. | nothing |
+| **Vercel** | `vercel --prod` | the `vercel` CLI, signed in |
+| **Netlify** | `netlify deploy --prod` | the `netlify` CLI, signed in |
+| **Surge** | `surge` | the `surge` CLI, signed in |
+| **GitHub Pages** | pushes a branch and enables Pages | `git` |
+
+The static bundle is produced by Aethryn itself and always works — including on a serverless
+deployment, where the command-line targets are not available but the bundle is. The other four
+need the project to exist as a real folder on the machine, so they are offered on a self-hosted
+install.
 
 ### Saving the files a conversation produced
 

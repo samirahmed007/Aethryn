@@ -1,8 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { WS_ROOT, runInRoot, runInRootKind, currentRoot, safe, writeFile, readText, tree, mkdir, removePath, relOf } from "./workspace";
-import { SESSIONS_DIR as SESSIONS_ROOT, isEphemeral } from "./roots";
+import { runInRoot, runInRootKind, currentRoot, safe, tree, mkdir, removePath, relOf, type TreeNode } from "./workspace";
+import { getStore, fsDirFor, cleanRel, storeInDatabase, workspaceIsDurable, buildTree } from "./ws-store";
 import { diffLines, applyEdits, applyUnifiedDiff, type Edit } from "./patch";
 
 /**
@@ -12,21 +12,27 @@ import { diffLines, applyEdits, applyUnifiedDiff, type Edit } from "./patch";
  * The agent runs inside that directory, so files it writes, commands it runs and projects it
  * builds belong to that conversation and cannot leak into another one.
  *
- * On a serverless platform the deployment directory is read-only, so the sessions fall back
- * to the platform's temporary directory. There they live for the lifetime of the instance
- * rather than forever – a local or self-hosted install keeps them for good.
+ * On a serverless platform the deployment directory is read-only and every route runs in its
+ * own instance, so the files of a session are kept in the database instead. There they survive
+ * for good rather than only for the lifetime of one instance.
  */
 
-export const SESSIONS_DIR = SESSIONS_ROOT();
-
-/** The directory the session folders actually live in. */
+/** The directory the session folders live in on disk. */
 export function sessionsRoot(): string {
-  return SESSIONS_ROOT();
+  return fsDirFor("session:_");
 }
 
-/** True when the session workspaces survive only for the lifetime of the process. */
+/** The directory the session folders actually live in. */
+export const SESSIONS_DIR = sessionsRoot();
+
+/**
+ * True when the session workspaces survive only for the lifetime of the process.
+ *
+ * A serverless deployment keeps them in the database, so they survive there. Only a
+ * self-hosted install whose workspace folder is read-only falls back to temporary storage.
+ */
 export function sessionsAreEphemeral(): boolean {
-  return isEphemeral();
+  return !workspaceIsDurable();
 }
 
 /** Sanitise a session identifier so it can never escape the sessions directory. */
@@ -39,18 +45,23 @@ export function sessionKey(sessionId: string): string {
   return safeKey;
 }
 
+/** The key a session's files are stored under. */
+export function sessionRootKey(sessionId: string): string {
+  return `session:${sessionKey(sessionId)}`;
+}
+
 export function sessionRoot(sessionId: string): string {
-  const root = path.join(sessionsRoot(), sessionKey(sessionId));
-  fs.mkdirSync(root, { recursive: true });
-  return root;
+  const dir = fsDirFor(sessionRootKey(sessionId));
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch {
+    /* the database store does not need a directory */
+  }
+  return dir;
 }
 
 export function sessionExists(sessionId: string): boolean {
-  try {
-    return fs.existsSync(path.join(sessionsRoot(), sessionKey(sessionId)));
-  } catch {
-    return false;
-  }
+  return true;
 }
 
 /** Run `fn` with the workspace rooted at the session directory. */
@@ -85,30 +96,40 @@ export function classifyFile(name: string): SessionFile["kind"] {
 }
 
 /** Flat list of every file in the session workspace. */
-export function listSessionFiles(sessionId: string, limit = 500): SessionFile[] {
-  return inSession(sessionId, () => {
-    const out: SessionFile[] = [];
-    const walk = (nodes: ReturnType<typeof tree>, prefix = "") => {
-      for (const n of nodes) {
-        if (n.type === "dir") {
-          if (["node_modules", ".git", ".next", "__pycache__", ".venv"].includes(n.name)) continue;
-          walk(n.children ?? [], n.path);
-        } else {
-          const abs = safe(n.path);
-          let st: fs.Stats;
-          try {
-            st = fs.statSync(abs);
-          } catch {
-            continue;
-          }
-          out.push({ path: n.path, name: n.name, size: st.size, mtime: st.mtimeMs, kind: classifyFile(n.name) });
-        }
-      }
-      void prefix;
-    };
-    walk(tree("", 8));
-    return out.sort((a, b) => b.mtime - a.mtime).slice(0, limit);
-  });
+export async function listSessionFiles(sessionId: string, limit = 500): Promise<SessionFile[]> {
+  const entries = await getStore().list(sessionRootKey(sessionId));
+  return entries
+    .filter((e) => !e.isDir && !e.path.startsWith(".aethryn/"))
+    .map((e) => ({
+      path: e.path,
+      name: e.path.split("/").pop() ?? e.path,
+      size: e.size,
+      mtime: e.mtime,
+      kind: classifyFile(e.path.split("/").pop() ?? ""),
+    }))
+    .sort((a, b) => b.mtime - a.mtime)
+    .slice(0, limit);
+}
+
+/** The file tree of a session workspace. */
+export async function sessionTree(sessionId: string): Promise<TreeNode[]> {
+  const entries = await getStore().list(sessionRootKey(sessionId));
+  return buildTree(entries);
+}
+
+/** Read one file from the session workspace. */
+export async function readSessionFile(sessionId: string, rel: string): Promise<{ text: string; size: number; binary: boolean }> {
+  const buf = await getStore().read(sessionRootKey(sessionId), cleanRel(rel));
+  if (!buf) throw new Error(`'${rel}' does not exist.`);
+  const binary = buf.subarray(0, 4000).includes(0);
+  return { text: binary ? "" : buf.toString("utf8"), size: buf.length, binary };
+}
+
+/** Write a file straight into the session workspace (no approval needed). */
+export async function saveSessionFile(sessionId: string, rel: string, content: string, append = false): Promise<number> {
+  const clean = cleanRel(rel);
+  if (!clean) throw new Error("A file path is required.");
+  return getStore().write(sessionRootKey(sessionId), clean, content, append);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -134,54 +155,80 @@ export type PendingPatch = {
   next?: string;
   previous?: string;
   /**
-   * Where the change belongs on disk.
+   * Where the change belongs.
    *
    * The agent may work in the chat sandbox or, when local access is switched on, in a folder
    * on the machine. Keeping the absolute target means an approved patch always lands in the
    * same place, even if the root changed in between.
    */
   abs?: string;
+  /** The session the patch targets – a chat sandbox or a project. */
+  rootKey?: string;
 };
 
-function patchFile(sessionId: string, id: string): string {
-  return path.join(sessionsRoot(), ".patches", sessionKey(sessionId), `${id}.json`);
+/* The patches are small JSON records; they live in the workspace store next to the session. */
+function patchKey(sessionId: string): string {
+  return `patch:${sessionKey(sessionId)}`;
 }
 
-export function savePatch(p: PendingPatch): PendingPatch {
-  const dir = path.join(sessionsRoot(), ".patches", sessionKey(p.sessionId));
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(patchFile(p.sessionId, p.id), JSON.stringify(p, null, 2));
+function patchPath(id: string): string {
+  return `${id}.json`;
+}
+
+export async function savePatch(p: PendingPatch): Promise<PendingPatch> {
+  try {
+    await getStore().write(patchKey(p.sessionId), patchPath(p.id), JSON.stringify(p));
+  } catch {
+    /* the proposal is remembered in memory even when the write fails */
+  }
+  memoryPatches.set(`${sessionKey(p.sessionId)}:${p.id}`, p);
   return p;
 }
 
-export function listPatches(sessionId: string): PendingPatch[] {
-  const dir = path.join(sessionsRoot(), ".patches", sessionKey(sessionId));
-  if (!fs.existsSync(dir)) return [];
+const memoryPatches = new Map<string, PendingPatch>();
+
+export async function listPatches(sessionId: string): Promise<PendingPatch[]> {
   const out: PendingPatch[] = [];
-  for (const f of fs.readdirSync(dir)) {
-    if (!f.endsWith(".json")) continue;
-    try {
-      out.push(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")));
-    } catch {
-      /* a corrupt patch file is ignored rather than breaking the whole list */
+  try {
+    const entries = await getStore().list(patchKey(sessionId));
+    for (const e of entries) {
+      if (e.isDir || !e.path.endsWith(".json")) continue;
+      const buf = await getStore().read(patchKey(sessionId), e.path);
+      if (!buf) continue;
+      try {
+        out.push(JSON.parse(buf.toString("utf8")));
+      } catch {
+        /* a corrupt patch record is ignored rather than breaking the whole list */
+      }
     }
+  } catch {
+    /* no patch folder yet */
   }
-  return out.sort((a, b) => b.createdAt - a.createdAt);
+  for (const p of memoryPatches.values()) if (p.sessionId === sessionKey(sessionId)) out.push(p);
+  const seen = new Set<string>();
+  return out
+    .filter((p) => (seen.has(p.id) ? false : (seen.add(p.id), true)))
+    .sort((a, b) => b.createdAt - a.createdAt);
 }
 
-export function getPatch(sessionId: string, id: string): PendingPatch | null {
+export async function getPatch(sessionId: string, id: string): Promise<PendingPatch | null> {
+  const mem = memoryPatches.get(`${sessionKey(sessionId)}:${id}`);
+  if (mem) return mem;
   try {
-    return JSON.parse(fs.readFileSync(patchFile(sessionId, id), "utf8"));
+    const buf = await getStore().read(patchKey(sessionId), patchPath(id));
+    if (!buf) return null;
+    return JSON.parse(buf.toString("utf8")) as PendingPatch;
   } catch {
     return null;
   }
 }
 
-export function setPatchStatus(sessionId: string, id: string, status: PendingPatch["status"]): PendingPatch | null {
-  const p = getPatch(sessionId, id);
+export async function setPatchStatus(sessionId: string, id: string, status: PendingPatch["status"]): Promise<PendingPatch | null> {
+  const p = await getPatch(sessionId, id);
   if (!p) return null;
   p.status = status;
-  return savePatch(p);
+  await savePatch(p);
+  return p;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -195,12 +242,12 @@ export type ProposeResult = {
 };
 
 /**
- * Propose a change to a file in the session workspace.
+ * Propose a change to a file.
  *
  * Nothing is written until the change is approved – the caller receives a diff and applies
  * the patch later through `applyPatch()`.
  */
-export function proposePatch(
+export async function proposePatch(
   sessionId: string,
   input: {
     path: string;
@@ -210,79 +257,83 @@ export function proposePatch(
     content?: string;
     kind?: PatchKind;
   },
-  opts: { root?: string; kind?: "session" | "local" } = {},
-): ProposeResult {
-  const rel = String(input.path ?? "").replace(/^[/\\]+/, "");
+  opts: { root?: string; kind?: "session" | "local"; rootKey?: string } = {},
+): Promise<ProposeResult> {
+  const rel = cleanRel(input.path);
   if (!rel) throw new Error("A file path is required.");
 
-  // Everything below runs inside the folder the agent is working in – the chat sandbox by
-  // default, or the machine's own folder when local access is switched on.
-  const inRoot = opts.root
-    ? <T,>(fn: () => T) => runInRootKind(opts.root!, opts.kind ?? "local", fn)
-    : <T,>(fn: () => T) => inSession(sessionId, fn);
+  // The agent may be working in the chat sandbox, in a project, or in a folder on the machine.
+  // Each has its own file store, so the proposal is made against the same place the change
+  // will be applied to.
+  const rootKind = opts.kind ?? "session";
+  const rootKey = opts.rootKey || sessionRootKey(sessionId);
+  const useStore = rootKind !== "local";
 
-  return inRoot(() => {
-    const abs = safe(rel);
-
-    let previous = "";
-    let exists = false;
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-      const r = readText(rel);
-      if (r.binary) throw new Error(`'${rel}' is a binary file and cannot be patched.`);
-      previous = r.text;
+  let previous = "";
+  let exists = false;
+  if (useStore) {
+    const buf = await getStore().read(rootKey, rel);
+    if (buf) {
+      if (buf.subarray(0, 4000).includes(0)) throw new Error(`'${rel}' is a binary file and cannot be patched.`);
+      previous = buf.toString("utf8");
       exists = true;
     }
-
-    let next: string;
-    let diff: string;
-
-    if (typeof input.diff === "string" && input.diff.trim()) {
-      // A unified diff from the model.
-      next = applyUnifiedDiff(previous, input.diff);
-      diff = normaliseDiff(input.diff);
-    } else if (Array.isArray(input.edits) && input.edits.length) {
-      const r = applyEdits(previous, input.edits);
-      if (!r.ok) throw new Error(r.error ?? "The patch did not apply.");
-      next = r.content;
-      diff = diffLines(previous, next, rel);
-    } else if (typeof input.content === "string") {
-      next = input.content;
-      diff = diffLines(previous, next, rel);
-    } else {
-      throw new Error("Nothing to patch – provide edits, a diff or new content.");
+  } else {
+    const abs = safe(rel);
+    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+      const r = fs.readFileSync(abs, "utf8");
+      previous = r;
+      exists = true;
     }
+  }
 
-    if (next === previous) {
-      throw new Error("The patch would not change anything.");
-    }
+  let next: string;
+  let diff: string;
 
-    const kind: PatchKind = input.kind ?? (!exists ? "create" : "update");
-    const stat = countChanges(diff);
+  if (typeof input.diff === "string" && input.diff.trim()) {
+    next = applyUnifiedDiff(previous, input.diff);
+    diff = normaliseDiff(input.diff);
+  } else if (Array.isArray(input.edits) && input.edits.length) {
+    const r = applyEdits(previous, input.edits);
+    if (!r.ok) throw new Error(r.error ?? "The patch did not apply.");
+    next = r.content;
+    diff = diffLines(previous, next, rel);
+  } else if (typeof input.content === "string") {
+    next = input.content;
+    diff = diffLines(previous, next, rel);
+  } else {
+    throw new Error("Nothing to patch – provide edits, a diff or new content.");
+  }
 
-    const patch: PendingPatch = {
-      id: crypto.randomUUID(),
-      sessionId: sessionKey(sessionId),
-      path: rel,
-      kind,
-      title: kind === "create" ? `Create ${rel}` : kind === "delete" ? `Delete ${rel}` : `Update ${rel}`,
-      reason: input.reason ?? "",
-      diff,
-      added: stat.added,
-      removed: stat.removed,
-      createdAt: Date.now(),
-      status: "pending",
-      next,
-      previous,
-      abs,
-    };
-    savePatch(patch);
-    return { patch, preview: next };
-  });
+  if (next === previous) throw new Error("The patch would not change anything.");
+
+  const kind: PatchKind = input.kind ?? (!exists ? "create" : "update");
+  const stat = countChanges(diff);
+
+  const patch: PendingPatch = {
+    id: crypto.randomUUID(),
+    sessionId: sessionKey(sessionId),
+    path: rel,
+    kind,
+    title: kind === "create" ? `Create ${rel}` : kind === "delete" ? `Delete ${rel}` : `Update ${rel}`,
+    reason: input.reason ?? "",
+    diff,
+    added: stat.added,
+    removed: stat.removed,
+    createdAt: Date.now(),
+    status: "pending",
+    next,
+    previous,
+    abs: useStore ? undefined : safe(rel),
+    rootKey,
+  };
+  memoryPatches.set(`${sessionKey(sessionId)}:${patch.id}`, patch);
+  await savePatch(patch);
+  return { patch, preview: next };
 }
 
 function normaliseDiff(d: string): string {
-  const lines = d.replace(/\r\n/g, "\n").split("\n");
-  return lines.join("\n");
+  return d.replace(/\r\n/g, "\n").split("\n").join("\n");
 }
 
 export function countChanges(diff: string): { added: number; removed: number } {
@@ -295,68 +346,52 @@ export function countChanges(diff: string): { added: number; removed: number } {
   return { added, removed };
 }
 
-/** Apply an approved patch to the session workspace. */
-export function applyPatch(sessionId: string, id: string): { ok: boolean; path: string; message: string } {
-  const p = getPatch(sessionId, id);
+/** Apply an approved patch. */
+export async function applyPatch(sessionId: string, id: string): Promise<{ ok: boolean; path: string; message: string }> {
+  const p = await getPatch(sessionId, id);
   if (!p) return { ok: false, path: "", message: "That patch no longer exists." };
   if (p.status === "applied") return { ok: true, path: p.path, message: "Already applied." };
   if (p.status === "rejected") return { ok: false, path: p.path, message: "That patch was rejected." };
-  return inSession(sessionId, () => {
-    try {
-      if (p.kind === "delete") {
-        const abs = p.abs ?? safe(p.path);
-        if (fs.existsSync(abs)) fs.rmSync(abs, { force: true, recursive: true });
-      } else {
-        const abs = p.abs ?? safe(p.path);
-        fs.mkdirSync(path.dirname(abs), { recursive: true });
-        fs.writeFileSync(abs, p.next ?? "");
+  try {
+    if (p.abs) {
+      // A local folder – the absolute path decides where it lands.
+      if (p.kind === "delete") fs.rmSync(p.abs, { force: true, recursive: true });
+      else {
+        fs.mkdirSync(path.dirname(p.abs), { recursive: true });
+        fs.writeFileSync(p.abs, p.next ?? "");
       }
-      setPatchStatus(sessionId, id, "applied");
-      return { ok: true, path: p.path, message: `${p.title} applied.` };
-    } catch (e) {
-      return { ok: false, path: p.path, message: (e as Error).message };
+    } else {
+      const key = p.rootKey ?? sessionRootKey(sessionId);
+      if (p.kind === "delete") await getStore().remove(key, p.path);
+      else await getStore().write(key, p.path, p.next ?? "");
     }
-  });
+    await setPatchStatus(sessionId, id, "applied");
+    return { ok: true, path: p.path, message: `${p.title} applied.` };
+  } catch (e) {
+    return { ok: false, path: p.path, message: (e as Error).message };
+  }
 }
 
 /** Discard a pending patch. */
-export function rejectPatch(sessionId: string, id: string): { ok: boolean; message: string } {
-  const p = setPatchStatus(sessionId, id, "rejected");
+export async function rejectPatch(sessionId: string, id: string): Promise<{ ok: boolean; message: string }> {
+  const p = await setPatchStatus(sessionId, id, "rejected");
   if (!p) return { ok: false, message: "That patch no longer exists." };
   return { ok: true, message: "Patch discarded." };
-}
-
-/* -------------------------------------------------------------------------- */
-/*                            direct file writes                               */
-/* -------------------------------------------------------------------------- */
-
-/** Write a file straight into the session workspace (no approval needed). */
-export function saveSessionFile(sessionId: string, rel: string, content: string, append = false): number {
-  return inSession(sessionId, () => {
-    const clean = rel.replace(/^[/\\]+/, "");
-    if (!clean) throw new Error("A file path is required.");
-    mkdir(path.dirname(clean));
-    return writeFile(clean, content, append);
-  });
-}
-
-/** Read a file from the session workspace. */
-export function readSessionFile(sessionId: string, rel: string): { text: string; size: number; binary: boolean } {
-  return inSession(sessionId, () => {
-    const r = readText(rel.replace(/^[/\\]+/, ""));
-    return { text: r.text, size: r.size, binary: r.binary };
-  });
 }
 
 /** Remove every session workspace except the ones listed in `keep`. */
 export function pruneSessions(keep: string[] = [], maxAgeMs = 1000 * 60 * 60 * 24 * 14) {
   const base = sessionsRoot();
-  if (!fs.existsSync(base)) return 0;
   const keepSet = new Set(keep.map((k) => sessionKey(k)));
   let removed = 0;
   const now = Date.now();
-  for (const d of fs.readdirSync(base)) {
-    if (d === ".patches") continue;
+  let ids: string[] = [];
+  try {
+    ids = fs.readdirSync(base);
+  } catch {
+    return 0;
+  }
+  for (const d of ids) {
     if (keepSet.has(d)) continue;
     const abs = path.join(base, d);
     try {
