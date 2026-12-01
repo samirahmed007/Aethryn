@@ -409,6 +409,9 @@ export function Playground() {
       .then((r) => {
         if (dead) return;
         setSavedProject(r.project ?? null);
+        // The conversation belongs to this project – the panel and the agent both follow it,
+        // so the work stays in one folder instead of drifting back into the sandbox.
+        if (r.project) setProjectId(r.project.id);
       })
       .catch(() => {});
     return () => {
@@ -482,7 +485,7 @@ export function Playground() {
             : null;
     const t = setTimeout(() => setDockRoot(next), 0);
     return () => clearTimeout(t);
-  }, [chatId, modes.agent, savedProject, title]);
+  }, [chatId, modes.agent, savedProject, title, projectId]);
 
   const grouped = (() => {
     const g: Record<string, Chat[]> = {};
@@ -673,6 +676,13 @@ export function Playground() {
                   if (!last) return toast("There is nothing to save yet.", "info");
                   void saveFilesToWorkspace(last.content);
                 }}
+                onFiled={(project) => {
+                  // The sandbox became a project – the panel follows it, and so does the
+                  // conversation, so the agent keeps working in that one folder.
+                  setProjectId(project.id);
+                  setSavedProject({ id: project.id, name: project.name });
+                  setDockRoot({ kind: "project", id: project.id, name: project.name });
+                }}
                 onToast={(m, k) => toast(m, k)}
               />
             </div>
@@ -693,6 +703,13 @@ export function Playground() {
                   const last = [...messages].reverse().find((m) => m.role === "assistant" && m.content);
                   if (!last) return toast("There is nothing to save yet.", "info");
                   void saveFilesToWorkspace(last.content);
+                }}
+                onFiled={(project) => {
+                  // The sandbox became a project – the panel follows it, and so does the
+                  // conversation, so the agent keeps working in that one folder.
+                  setProjectId(project.id);
+                  setSavedProject({ id: project.id, name: project.name });
+                  setDockRoot({ kind: "project", id: project.id, name: project.name });
                 }}
                 onToast={(m, k) => toast(m, k)}
               />

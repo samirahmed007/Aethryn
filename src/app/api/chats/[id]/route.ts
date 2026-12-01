@@ -9,7 +9,16 @@ export const GET = wrap<{ id: string }>(async (_r, { id }) => {
   const [chat] = await db.select().from(chats).where(eq(chats.id, id));
   if (!chat) return bad("Chat not found.", 404);
   const rows = await db.select().from(messages).where(eq(messages.chatId, id)).orderBy(asc(messages.idx));
-  return json({ chat, messages: rows.map((m) => ({ id: m.id, role: m.role, content: m.content, ...m.meta })) });
+  return json({
+    chat,
+    // The stored id is scoped to the conversation, so two chats can never fight over the same
+    // message id. The original id travels in the meta and is handed back to the client.
+    messages: rows.map((m) => {
+      const meta = (m.meta ?? {}) as Record<string, unknown>;
+      const { __orig, ...rest } = meta;
+      return { id: typeof __orig === "string" ? __orig : m.id, role: m.role, content: m.content, ...rest };
+    }),
+  });
 });
 
 type M = { id: string; role: string; content: string; [k: string]: unknown };
@@ -31,7 +40,9 @@ export const PUT = wrap<{ id: string }>(async (req, { id }) => {
         await tx.insert(messages).values(
           list.slice(i, i + 50).map((m, j) => {
             const { id: mid, role, content, ...meta } = m;
-            return { id: mid, chatId: id, idx: i + j, role, content: content ?? "", meta };
+            // The id is scoped to the conversation: the original id travels in the meta and is
+            // handed back to the client, so nothing changes for the user.
+            return { id: `${id}~${mid}`, chatId: id, idx: i + j, role, content: content ?? "", meta: { ...meta, __orig: mid } };
           }),
         );
       }

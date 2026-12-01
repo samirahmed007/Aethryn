@@ -30,12 +30,28 @@ export const POST = wrap(async (req) => {
     const name = String(b.title ?? b.name ?? "").trim();
     if (!name) return bad("A title is required so the files can be filed under it.");
     const files = Array.isArray(b.files) ? b.files : [];
-    if (!files.length) return bad("There are no files to save.");
-    const clean = files
+    const sessionId = b.sessionId ? String(b.sessionId) : undefined;
+    // When no files are sent, the session's own workspace is filed instead – that is the
+    // "keep the work the agent did" case, and it must not depend on the browser knowing
+    // which files exist.
+    let clean = files
       .map((f: any) => ({ path: String(f.path ?? "").trim(), content: String(f.content ?? "") }))
       .filter((f: { path: string }) => f.path && !f.path.includes(".."));
-    if (!clean.length) return bad("There are no valid files to save.");
-    const sessionId = b.sessionId ? String(b.sessionId) : undefined;
+    if (!clean.length && sessionId) {
+      try {
+        const { getStore } = await import("@/lib/ws-store");
+        const entries = await getStore().list(`session:${sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}`);
+        for (const e of entries) {
+          if (e.isDir) continue;
+          const buf = await getStore().read(`session:${sessionId.replace(/[^a-zA-Z0-9_-]/g, "")}`, e.path);
+          if (!buf) continue;
+          clean.push({ path: e.path, content: buf.toString("utf8") });
+        }
+      } catch {
+        /* fall through to the usual error below */
+      }
+    }
+    if (!clean.length) return bad("There are no files to save.");
     const { project, written, moved } = await saveFilesToProject(name, clean, {
       kind: "chat",
       sessionId,

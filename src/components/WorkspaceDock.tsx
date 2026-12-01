@@ -1,7 +1,7 @@
 "use client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Bot, ChevronDown, Code2, Copy, Download, Eye, File as FileIcon, FileCode2, Folder, FolderOpen, Globe,
+  Bot, ChevronDown, Code2, Copy, Download, Eye, File as FileIcon, FileCode2, Folder, FolderOpen, FolderTree, Globe,
   Loader2, PanelBottom, Play, Plus, RefreshCw, Rocket, Save, Square, Terminal, Trash2, Upload, Wifi, X, Zap,
 } from "lucide-react";
 import { CodeViewer, type CodeFile } from "./CodeViewer";
@@ -30,6 +30,15 @@ export type DockRoot = {
 
 type TreeNode = { name: string; path: string; type: "dir" | "file"; size?: number; children?: TreeNode[] };
 
+/**
+ * A file that is open in the editor.
+ *
+ * `text` is what is stored, `draft` is what has been typed since the last save. Keeping the
+ * two apart means several files can be open at the same time without losing an edit when the
+ * user switches to another tab.
+ */
+type DockFile = { path: string; text: string; size: number; binary?: boolean; draft?: string };
+
 type Tab = "code" | "preview" | "terminal" | "publish";
 
 const IMG = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
@@ -40,6 +49,7 @@ export function WorkspaceDock({
   onClose,
   agentMode,
   onSaveFiles,
+  onFiled,
   onToast,
 }: {
   root: DockRoot | null;
@@ -48,20 +58,24 @@ export function WorkspaceDock({
   agentMode?: boolean;
   /** Offered in the footer when the conversation produced files that could be saved. */
   onSaveFiles?: () => void;
+  /** Called after a sandbox was filed under a project, so the panel can follow it. */
+  onFiled?: (project: { id: string; name: string }) => void;
   onToast?: (m: string, kind?: "ok" | "err" | "info") => void;
 }) {
   const toast = useToast();
-  const say = onToast ?? ((m: string, k?: "ok" | "err" | "info") => toast(m, k));
+  // Kept in a memo so the callbacks that use it do not change on every render.
+  const say = useMemo(() => onToast ?? ((m: string, k?: "ok" | "err" | "info") => toast(m, k)), [onToast, toast]);
   const [tab, setTab] = useState<Tab>("code");
   const [split, setSplit] = useLocalStorage("aeth.dock.split", true);
   const [tree, setTree] = useState<TreeNode[]>([]);
   const [openDirs, setOpenDirs] = useState<Set<string>>(new Set());
   /** Folders the user closed by hand – they stay closed when the tree is refreshed. */
   const closedDirs = useRef<Set<string>>(new Set());
-  const [file, setFile] = useState<CodeFile | null>(null);
+  /** The files that are open in the editor, in the order they were opened. */
+  const [tabs, setTabs] = useState<DockFile[]>([]);
+  const [activePath, setActivePath] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState("");
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -101,8 +115,8 @@ export function WorkspaceDock({
 
   useEffect(() => {
     const t = setTimeout(() => {
-      setFile(null);
-      setDirty(false);
+      setTabs([]);
+      setActivePath("");
       void loadTree();
     }, 0);
     return () => clearTimeout(t);
@@ -123,6 +137,16 @@ export function WorkspaceDock({
     setOpenDirs(dirs);
   }, [tree]);
 
+  /** The file the editor is showing. Its text is the draft when there is one. */
+  const file: CodeFile | null = useMemo(() => {
+    const t = tabs.find((x) => x.path === activePath);
+    if (!t) return null;
+    return { path: t.path, text: t.draft ?? t.text, size: t.size, binary: t.binary, original: t.text };
+  }, [tabs, activePath]);
+
+  /** True when the open file holds changes that were not written back yet. */
+  const dirty = useMemo(() => tabs.some((t) => t.draft !== undefined && t.draft !== t.text), [tabs]);
+
   // Keep the tree fresh while the agent is working.
   useEffect(() => {
     if (!open || !agentMode) return;
@@ -133,11 +157,22 @@ export function WorkspaceDock({
   const readFile = useCallback(
     async (p: string) => {
       if (!root) return;
+      // A file that is already open is simply brought forward – it is not re-read, so an
+      // unsaved edit in another tab survives.
+      setTabs((ts) => {
+        if (ts.some((t) => t.path === p)) return ts;
+        return ts;
+      });
+      const already = tabs.some((t) => t.path === p);
+      if (already) {
+        setActivePath(p);
+        return;
+      }
       setLoading(true);
       try {
         if (IMG.test(p)) {
-          setFile({ path: p, text: "", size: 0, binary: true });
-          setDirty(false);
+          setTabs((ts) => [...ts.filter((t) => t.path !== p), { path: p, text: "", size: 0, binary: true }]);
+          setActivePath(p);
           return;
         }
         const r =
@@ -148,15 +183,16 @@ export function WorkspaceDock({
                 json: { action: "read", path: p },
                 quiet: true,
               });
-        setFile({ path: r.path ?? p, text: r.text ?? "", size: r.size ?? 0, binary: r.binary, original: r.text ?? "" });
-        setDirty(false);
+        const path = r.path ?? p;
+        setTabs((ts) => [...ts.filter((t) => t.path !== path), { path, text: r.text ?? "", size: r.size ?? 0, binary: r.binary }]);
+        setActivePath(path);
       } catch (e) {
         say((e as Error).message, "err");
       } finally {
         setLoading(false);
       }
     },
-    [root, say],
+    [root, say, tabs],
   );
 
   const saveFile = useCallback(
@@ -169,8 +205,7 @@ export function WorkspaceDock({
         } else {
           await api(`/api/sessions/${root.id}/files`, { method: "POST", json: { action: "write", path, content } });
         }
-        setFile((f) => (f && f.path === path ? { ...f, text: content, original: content } : f));
-        setDirty(false);
+        setTabs((ts) => ts.map((t) => (t.path === path ? { ...t, text: content, draft: undefined } : t)));
         say(`Saved ${path}`, "ok");
         void loadTree();
       } catch (e) {
@@ -188,13 +223,14 @@ export function WorkspaceDock({
       try {
         if (root.kind === "project") await api(`/api/projects/${root.id}`, { method: "POST", json: { action: "delete", path: p } });
         else await api(`/api/sessions/${root.id}/files`, { method: "POST", json: { action: "delete", path: p } });
-        if (file?.path === p) setFile(null);
+        setTabs((ts) => ts.filter((t) => t.path !== p));
+        setActivePath((a) => (a === p ? "" : a));
         void loadTree();
       } catch (e) {
         say((e as Error).message, "err");
       }
     },
-    [root, file, loadTree, say],
+    [root, loadTree, say],
   );
 
   const newFile = useCallback(async () => {
@@ -210,6 +246,32 @@ export function WorkspaceDock({
       say((e as Error).message, "err");
     }
   }, [root, loadTree, readFile, say]);
+
+  /**
+   * File the sandbox under a project.
+   *
+   * The files are moved, not copied, so the agent keeps working in the same folder and there
+   * is never a second, older copy of the same work.
+   */
+  const fileUnderProject = useCallback(async () => {
+    if (!root) return;
+    const name = prompt("File these files under which project?", root.name === "Session sandbox" ? "My project" : root.name);
+    if (!name) return;
+    setBusy("Filing the files…");
+    try {
+      const r = await api<{ project: { id: string; name: string }; moved?: number; written?: string[] }>("/api/projects", {
+        method: "POST",
+        json: { action: "save-files", title: name, sessionId: root.id, files: [] },
+      });
+      const moved = r.moved ?? 0;
+      say(`Filed ${moved || (r.written?.length ?? 0)} file${(moved || (r.written?.length ?? 0)) === 1 ? "" : "s"} under “${r.project.name}”`, "ok");
+      onFiled?.(r.project);
+    } catch (e) {
+      say((e as Error).message, "err");
+    } finally {
+      setBusy("");
+    }
+  }, [root, say, onFiled]);
 
   const upload = useCallback(
     async (files: File[]) => {
@@ -325,11 +387,53 @@ export function WorkspaceDock({
             </div>
           </div>
 
+          {/* the files that are open, like the tabs of an editor */}
+          {!!tabs.length && (tab === "code" || (split && tab !== "publish")) && (
+            <div className="flex flex-none items-stretch gap-px overflow-x-auto border-b border-line bg-bg2 pl-1">
+              {tabs.map((t) => {
+                const isActive = t.path === activePath;
+                const changed = t.draft !== undefined && t.draft !== t.text;
+                return (
+                  <div
+                    key={t.path}
+                    onClick={() => setActivePath(t.path)}
+                    title={t.path}
+                    className={cx(
+                      "group flex max-w-[190px] cursor-pointer items-center gap-1.5 border-b-2 px-2.5 py-1.5 text-[11.5px]",
+                      isActive ? "border-accent2 bg-panel2 text-fg" : "border-transparent text-muted hover:bg-panel2/60 hover:text-fg",
+                    )}
+                  >
+                    {t.binary ? <FileIcon size={11} className="flex-none text-faint" /> : <FileCode2 size={11} className="flex-none text-faint" />}
+                    <span className="min-w-0 flex-1 truncate">{t.path.split("/").pop()}</span>
+                    {changed && <span className="h-1.5 w-1.5 flex-none rounded-full bg-warn" title="Unsaved changes" />}
+                    <button
+                      className="flex-none rounded p-0.5 text-faint opacity-0 transition-opacity hover:text-danger group-hover:opacity-100"
+                      title="Close the file"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setTabs((ts) => ts.filter((x) => x.path !== t.path));
+                        setActivePath((a) => (a === t.path ? "" : a));
+                      }}
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* content */}
           <div className="flex min-h-0 flex-1 flex-col">
             {(tab === "code" || (split && tab === "preview")) && (
               <div className={cx("min-h-0 flex-1", split ? "h-1/2" : "flex-1")}>
-                <CodeViewer file={file} saving={saving} onSave={saveFile} onRevert={() => file && setFile({ ...file, text: file.original ?? file.text })} />
+                <CodeViewer
+                  file={file}
+                  saving={saving}
+                  onSave={saveFile}
+                  onChange={(path, text) => setTabs((ts) => ts.map((t) => (t.path === path ? { ...t, draft: text } : t)))}
+                  onRevert={() => file && setTabs((ts) => ts.map((t) => (t.path === file.path ? { ...t, draft: undefined } : t)))}
+                />
               </div>
             )}
             {(tab === "preview" || (split && tab === "code")) && (
@@ -351,9 +455,13 @@ export function WorkspaceDock({
           </span>
           {root.kind === "session" && <span className="rounded-md bg-panel2 px-2 py-1 text-[11px] font-semibold text-muted">Sandbox</span>}
         </div>
-        {onSaveFiles && (
+        {root.kind === "session" ? (
+          <button className="btn btn-sm !h-7" title="Move the files of this sandbox into a project" onClick={() => void fileUnderProject()} disabled={busy !== ""}>
+            <FolderTree size={12} /> File under a project
+          </button>
+        ) : onSaveFiles ? (
           <button className="btn btn-sm !h-7" title="Save the files from this conversation into the workspace" onClick={onSaveFiles}><Save size={12} /> Save files</button>
-        )}
+        ) : null}
         <div className="ml-auto flex items-center gap-1.5">
           <button className="btn btn-ghost btn-icon btn-sm" title="Refresh the file tree" onClick={() => void loadTree()}><RefreshCw size={13} /></button>
           <a className="btn btn-sm !h-7" href={`/api/workspace/download?path=&root=${root.kind}:${encodeURIComponent(root.id)}&zip=1`}><Download size={12} /> Download</a>
@@ -436,10 +544,24 @@ function PreviewPane({ root, onToast }: { root: DockRoot; onToast: (m: string, k
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-white">
-      <div className="flex h-8 flex-none items-center gap-2 border-b border-line bg-bg2 px-2.5">
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-faint">{entry}</span>
-        <button className="btn btn-ghost btn-icon btn-sm !h-6 !w-6" title="Reload the preview" onClick={() => setNonce((n) => n + 1)}><RefreshCw size={12} /></button>
-        <button className="btn btn-ghost btn-icon btn-sm !h-6 !w-6" title="Open in a new tab" onClick={() => window.open(url, "_blank")}><Globe size={12} /></button>
+      {/* The address bar of the preview – it shows what is really being served. */}
+      <div className="flex h-9 flex-none items-center gap-2 border-b border-line bg-bg2 px-2.5">
+        <div className="flex h-7 min-w-0 flex-1 items-center gap-2 rounded-lg bg-panel px-2.5">
+          <Globe size={11} className="flex-none text-faint" />
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted" title={url}>{entry}</span>
+          <button
+            className="flex-none text-faint transition-colors hover:text-fg"
+            title="Copy the preview address"
+            onClick={async () => {
+              await copyText(window.location.origin + url.split("?")[0]);
+              onToast("Copied the preview address", "ok");
+            }}
+          >
+            <Copy size={11} />
+          </button>
+        </div>
+        <button className="btn btn-ghost btn-icon btn-sm !h-7 !w-7" title="Reload the preview" onClick={() => setNonce((n) => n + 1)}><RefreshCw size={12} /></button>
+        <button className="btn btn-ghost btn-icon btn-sm !h-7 !w-7" title="Open in a new tab" onClick={() => window.open(url, "_blank")}><Square size={12} /></button>
       </div>
       <iframe
         ref={frameRef}

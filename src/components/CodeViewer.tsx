@@ -45,12 +45,15 @@ export function CodeViewer({
   file,
   onSave,
   onRevert,
+  onChange,
   readOnly,
   saving,
 }: {
   file: CodeFile | null;
   onSave?: (path: string, content: string) => Promise<void> | void;
   onRevert?: () => void;
+  /** Reports every keystroke, so the panel can keep the edit while the user switches tab. */
+  onChange?: (path: string, text: string) => void;
   readOnly?: boolean;
   saving?: boolean;
 }) {
@@ -99,6 +102,10 @@ export function CodeViewer({
 
   const dirty = draft !== (file.original ?? file.text);
   const lines = draft.split("\n");
+
+  // Tell the panel what the user typed. The draft itself stays here, so the editor keeps
+  // working even when the panel does not listen.
+  const report = (text: string) => onChange?.(file.path, text);
 
   const scrollSync = () => {
     const ta = taRef.current;
@@ -154,7 +161,10 @@ export function CodeViewer({
           spellCheck={false}
           readOnly={readOnly}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            report(e.target.value);
+          }}
           onScroll={scrollSync}
           onKeyDown={(e) => {
             if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); void doSave(); }

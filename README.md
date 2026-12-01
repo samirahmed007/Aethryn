@@ -60,7 +60,22 @@ npm start        # production server
 npm run lint     # eslint
 npm run db:generate   # drizzle schema -> SQL
 npm run db:migrate   # apply migrations
+npm run smoke    # check a running instance end to end
 ```
+
+### The smoke test
+
+`scripts/smoke.mjs` checks the parts of the app that must work no matter what – the workspace,
+the preview, the bundler, publishing, the memory of a task and the MCP registry. It needs no API
+key and cleans up after itself.
+
+```bash
+npm run smoke                                  # against http://localhost:3111
+npm run smoke -- https://aethryn-pi.vercel.app # against a deployment
+npm run smoke -- http://localhost:3111 --agent # also run one real agent turn
+```
+
+It exits with `1` when a check fails, so it can be used in CI.
 
 ---
 
@@ -211,15 +226,20 @@ files.
 
 | Panel | What it does |
 |---|---|
-| **Files** | The live tree of the folder the agent is working in. New file, upload, delete, all reflected while the agent works. |
-| **Code** | A real editor — line numbers, syntax highlighting, editable, with an explicit **Save**. `Ctrl+S` saves too. |
-| **Preview** | Serves the folder over HTTP and shows the page in a sandboxed frame. A `<base>` element is injected so relative assets resolve. **Run the build** executes the project's own `npm run build`. |
+| **Files** | The live tree of the folder the agent is working in. New file, upload, delete, all reflected while the agent works. Every folder is open unless you close it yourself. |
+| **Code** | A real editor — line numbers, syntax highlighting, editable, with an explicit **Save**. `Ctrl+S` saves too. Several files stay open at once, in tabs, and an unsaved edit survives switching to another file. |
+| **Preview** | Serves the folder over HTTP and shows the page in a sandboxed frame. A `<base>` element is injected so relative assets resolve. The address bar shows what is really being served, with a reload and a copy-link button. **Run the build** executes the project's own `npm run build`. |
 | **Terminal** | Every command the agent runs, with its output, streamed live. You can also type and run commands yourself in the same folder. |
 | **Publish** | Takes the project live: a self-contained HTML bundle that always works, or a real deploy through Vercel, Netlify, Surge or GitHub Pages. The panel tells you which tools are actually installed. |
 
 The panel resizes, collapses, and follows the conversation: in agent mode it shows the sandbox the
 agent is working in, and in a normal chat it shows the project the conversation's files were
 saved into.
+
+**One folder, never two copies.** A sandbox can be filed under a project with **File under a
+project** in the footer. The files are *moved*, not copied, and the conversation is bound to that
+project – so the agent keeps working in the same folder, a continuation does not start a second
+copy somewhere else, and the panel follows the project from then on.
 
 ---
 
