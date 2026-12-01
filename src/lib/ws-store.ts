@@ -392,3 +392,27 @@ export function buildTree(entries: StoreEntry[]): TreeNode[] {
   sort(root);
   return root;
 }
+
+/**
+ * Every root of one kind that holds files.
+ *
+ * The Workspace page uses it to list the conversations that have files, without keeping a
+ * separate registry: a root exists exactly when it has something in it.
+ */
+export async function listRootsOfKind(kind: "session" | "project" | "media" | "patch"): Promise<string[]> {
+  if (storeBackend() === "db") {
+    const rows = await db
+      .selectDistinct({ root: workspaceFiles.root })
+      .from(workspaceFiles)
+      .where(sql`${workspaceFiles.root} like ${kind + ":%"}`);
+    return rows.map((r) => r.root).sort();
+  }
+  const area = kind === "media" ? "media" : kind === "session" ? "sessions" : kind === "patch" ? "patches" : "projects";
+  let names: string[] = [];
+  try {
+    names = await fs.promises.readdir(path.join(storageBase(), area), { withFileTypes: true }).then((list) => list.filter((d) => d.isDirectory()).map((d) => d.name));
+  } catch {
+    return [];
+  }
+  return names.sort().map((n) => `${kind}:${n}`);
+}

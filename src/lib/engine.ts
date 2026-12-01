@@ -455,11 +455,25 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   const convo = toOA(req.messages);
   let msgs: OAMsg[] = [buildSystem(), ...convo];
 
-  if (agent && req.sessionId) {
+  // The memory block runs for every mode that has a session. In agent mode it carries the
+  // tool transcript; in a plain chat it carries the answers, so a cut-off reply can be
+  // continued from the exact character it stopped at.
+  /** The tail of the previous answer, when this turn continues one. */
+  let resumedTail = "";
+  if (req.sessionId) {
     const merged = mergeTranscript(stored?.transcript ?? [], req.messages, epoch, stored?.epoch ?? -1);
     const resumeInstruction = req.resume
       ? "Continue the task from exactly where you stopped. Do not repeat what you already did, do not restart the plan, do not ask what to do next – you already know what the task is."
       : "";
+    // What the previous answer already said, so a restart can be caught and dropped before
+    // the user ever sees it twice.
+    for (let i = (merged.base.length || 0) - 1; i >= 0; i--) {
+      const m = merged.base[i];
+      if (m.role === "assistant" && typeof m.content === "string" && m.content.trim()) {
+        resumedTail = m.content;
+        break;
+      }
+    }
     if (merged.reset) {
       // The conversation was edited or regenerated – the old memory no longer describes it.
       msgs = [buildSystem(), ...convo];
@@ -478,9 +492,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
     // The plan and the todo list are part of the task, not of the message flow, so they are
     // restored and shown to the user straight away.
     if (!merged.reset) {
-      if (restoredPlan.length) yield { t: "plan", items: restoredPlan };
-      if (restoredTodos.length) yield { t: "todos", items: restoredTodos };
-      if (stored?.goal) yield { t: "goal", text: stored.goal };
+      if (restoredPlan.length && agent) yield { t: "plan", items: restoredPlan };
+      if (restoredTodos.length && agent) yield { t: "todos", items: restoredTodos };
+      if (stored?.goal && agent) yield { t: "goal", text: stored.goal };
     }
   }
 
@@ -498,8 +512,36 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   let usageIn = 0;
   let usageOut = 0;
   let outChars = 0;
-  /** The full text produced across every continuation of this turn. */
-  let carried = "";
+  /**
+   * The full text produced across every continuation of this turn.
+   *
+   * When this request continues an earlier one, it is seeded with the tail of the answer that
+   * is already stored, so a model that restarts from the top is caught before the user sees
+   * the same text twice.
+   */
+  let carried = resumedTail.slice(-DEDUPE_WINDOW * 2);
+  /* ---------------------------------------------------------------- */
+  /*  The time this turn has                                             */
+  /* ---------------------------------------------------------------- */
+  // A serverless function is killed at maxDuration, in the middle of whatever it is doing.
+  // Anything written after the kill is lost, and the user sees a dead stream. Instead the turn
+  // watches its own clock and *finishes* just before the wall: the partial answer is stored,
+  // the client is told to continue, and the next request picks the task up from that point.
+  const serverlessHost = await (async () => {
+    try {
+      const { IS_SERVERLESS } = await import("./ws-store");
+      return IS_SERVERLESS;
+    } catch {
+      return false;
+    }
+  })();
+  // An explicit budget wins, so a self-hosted install can limit its turns too – and so the
+  // wrapping-up path can be tested anywhere. Otherwise only a serverless host needs one,
+  // because there the platform kills the function at maxDuration with no warning.
+  const envBudget = Number(process.env.AETHRYN_TURN_BUDGET_MS) || 0;
+  const TIME_BUDGET = envBudget ? Math.max(5_000, envBudget) : serverlessHost ? 50_000 : 0;
+  const outOfTime = () => TIME_BUDGET > 0 && Date.now() - started > TIME_BUDGET;
+
   /* ---------------------------------------------------------------- */
   /*  Keeping the memory of the task                                     */
   /* ---------------------------------------------------------------- */
@@ -507,7 +549,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   // by a timeout, a reload or a closed tab then resumes from the last completed step rather
   // than from nothing.
   const persist = async () => {
-    if (!agent || !req.sessionId) return;
+    // Every mode keeps a memory, not only the agent. A long answer that is cut off in a plain
+    // chat has to be resumable too – "press Continue and it starts over" was exactly that.
+    if (!req.sessionId) return;
     await saveAgentSession({
       id: req.sessionId,
       epoch,
@@ -640,10 +684,37 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
     return hits.slice(-20).map((h) => `#${h.i} ${h.m.role}: ${h.text.slice(0, 500)}`).join("\n\n");
   };
 
+  /** Set when the turn stopped because its time budget ran out, not because it was done. */
+  let budgetStop = false;
+
+  /**
+   * Wrap the turn up cleanly: keep what was written, tell the client to continue.
+   *
+   * `partial` is the text of the turn that was still being streamed, and `pendingCalls` says
+   * whether tool calls were streamed but not executed yet. A tool call in that state must not
+   * enter the transcript – the model would wait for a result that never comes – so the
+   * transcript stays at the last completed step, which is exactly where the next request
+   * resumes.
+   */
+  const wrapUpForBudget = async function* (partial: string, pendingCalls: number): AsyncGenerator<Ev> {
+    if (partial.trim() && pendingCalls === 0) {
+      msgs.push({ role: "assistant", content: partial });
+      carried += partial;
+    }
+    yield { t: "notice", level: "warn", message: "This request reached its time budget – everything so far is saved. Press Continue and the task carries on from this exact point." };
+    yield { t: "budget", reason: "time", steps, continuations: conts };
+    finishReason = "budget";
+    await persist();
+  };
+
   try {
     for (;;) {
       if (signal?.aborted) {
         finishReason = "aborted";
+        break;
+      }
+      if (outOfTime()) {
+        yield* wrapUpForBudget("", 0);
         break;
       }
       // Proactive compaction. When the catalogue does not know the model's context window we
@@ -720,7 +791,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       // A continuation turn is held back until it has been checked for repeats, so a model
       // that restarts the answer from the top never makes the user read it twice. Only once
       // the turn grows past the validation window is the rest streamed straight through.
-      let contTurn = conts > 0;
+      // A turn the user asked to continue is deduplicated exactly like an automatic one:
+      // a model that restarts the answer from the top must never make the user read it twice.
+      let contTurn = conts > 0 || !!req.resume;
       let buffer = "";
       let released = false;
       try {
@@ -759,6 +832,10 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
             usageOut += ev.completion;
           }
           if (signal?.aborted) break;
+          if (outOfTime()) {
+            budgetStop = true;
+            break;
+          }
         }
       } catch (e) {
         if (signal?.aborted) {
@@ -780,6 +857,17 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       }
       if (signal?.aborted) {
         finishReason = "aborted";
+        // The user stopped the turn, but what was already written is real work. Keep it, so
+        // Continue resumes from here instead of writing the answer again from the top.
+        if (acc.trim() && calls.size === 0) {
+          msgs.push({ role: "assistant", content: acc });
+          carried += acc;
+        }
+        await persist();
+        break;
+      }
+      if (budgetStop) {
+        yield* wrapUpForBudget(acc, calls.size);
         break;
       }
 
@@ -819,6 +907,13 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         .filter((c) => c.name && (allowed.has(c.name) || c.name.startsWith("mcp__")));
 
       if ((agent || mcpTools.length) && (nativeCalls.length || textCalls.length)) {
+        // A batch that starts now may not finish before the wall. Leaving it unexecuted is
+        // safe – the transcript only gains the tool exchange once the results are in – so the
+        // turn ends here and the next request redoes the step from a clean state.
+        if (outOfTime()) {
+          yield* wrapUpForBudget(acc, calls.size);
+          break;
+        }
         steps++;
         const toolMsgs: OAMsg[] = [];
         const results: string[] = [];

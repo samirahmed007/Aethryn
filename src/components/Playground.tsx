@@ -9,6 +9,7 @@ import { PatchApproval, SessionFilesPanel, type SessionPatch } from "./SessionFi
 import { WorkspaceDock, type DockRoot } from "./WorkspaceDock";
 import { SaveFilesModal } from "./SaveFiles";
 import { PanelToggle, SearchBox, Spinner, Toggle, cx, useDragResize, useToast } from "./ui";
+import { extractCodeBlocks, extFor } from "./Markdown";
 import { api, clientLog, downloadBlob, useLocalStorage } from "@/lib/client";
 import { processFile } from "@/lib/attach";
 import { describeFiles, extractFiles } from "@/lib/file-extract";
@@ -175,6 +176,28 @@ export function Playground() {
   }, [messages]);
 
   /* ---------- streaming run ---------- */
+  const fileCodeBlocks = useCallback(async (chatSession: string, content: string) => {
+    const blocks = extractCodeBlocks(content).filter((b) => b.code.trim());
+    if (!blocks.length) return;
+    const title = titleRef.current && titleRef.current !== "New chat" ? titleRef.current : "files";
+    const folder = title.replace(/[^a-zA-Z0-9._ -]/g, "").trim().replace(/\s+/g, "-").slice(0, 48) || "files";
+    const used = new Set<string>();
+    let written = 0;
+    for (const [i, b] of blocks.entries()) {
+      const name = (b.path ?? `file-${i + 1}.${extFor(b.lang)}`).replace(/^\/+/, "");
+      const path = `${folder}/${used.has(name) ? name.replace(/(\.[^./]+)?$/, `-${i + 1}$1`) : name}`;
+      used.add(name);
+      try {
+        await api(`/api/sessions/${chatSession}/files`, { method: "POST", json: { action: "write", path, content: b.code }, quiet: true });
+        written++;
+      } catch {
+        /* one blocked file must not stop the rest */
+      }
+    }
+    if (written) clientLog("info", "workspace", `${written} file${written === 1 ? "" : "s"} filed under ${folder}/ in this chat's workspace`);
+  }, []);
+
+
   const run = useCallback(async (history: Msg[], asst: Msg, cont = false) => {
     const id = chatIdRef.current;
     let draft: Msg = { ...asst, streaming: true, error: undefined, mode: { ...modes } };
@@ -187,10 +210,10 @@ export function Playground() {
     setStreaming(true);
     stick.current = true;
     const payload = history.map((m) => ({ role: m.role, content: m.content, attachments: m.role === "user" ? m.attachments : undefined }));
-    // In agent mode the server keeps the tool transcript, so a continuation resumes from the
-    // agent's own memory instead of replaying the visible conversation. Outside agent mode
-    // there is no memory, so the instruction travels with the messages.
-    if (cont && !modes.agent) payload.push({ role: "user", content: "Continue exactly from where you stopped. Do not repeat anything.", attachments: undefined });
+    // A continuation is built on the server, in every mode: the server keeps the transcript of
+    // the conversation, resumes from the exact character the answer stopped at, and streams
+    // only the new text. The client keeps the partial answer it already shows and the two
+    // halves join seamlessly.
     try {
       const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, signal: ac.signal, body: JSON.stringify({ messages: payload, model: modelRef.current, mode: modes, sessionId: id, epoch: epochRef.current, resume: cont, options: { temperature: opts.temperature >= 0 ? opts.temperature : undefined, systemPrompt: opts.systemPrompt || undefined, language: opts.language } }) });
       if (!res.ok || !res.body) throw new Error(`Server returned HTTP ${res.status}`);
@@ -224,6 +247,9 @@ export function Playground() {
             case "todos": draft = { ...draft, todos: ev.items }; break;
             case "goal": draft = { ...draft, goal: ev.text }; break;
             case "compaction": draft = { ...draft, compaction: { before: ev.before, after: ev.after, level: ev.level } }; clientLog("info", "playground", `Context compacted ${Math.round(ev.before / 1000)}K → ${Math.round(ev.after / 1000)}K tokens`); break;
+            // The server ran out of its time budget and wrapped the turn up cleanly. The
+            // answer is kept as it is; Continue resumes from the stored transcript.
+            case "budget": draft = { ...draft, finish: "budget" }; clientLog("info", "playground", "The turn reached its time budget – press Continue to carry on."); break;
             case "file": draft = { ...draft, files: [...(draft.files ?? []).filter((f) => f.path !== ev.path), { path: ev.path, name: ev.name, size: ev.size, description: ev.description }] }; break;
             case "patch": {
               const p = ev.patch as SessionPatch;
@@ -248,6 +274,10 @@ export function Playground() {
     setStreaming(false);
     abort.current = null;
     const final = msgsRef.current.map((m) => (m.id === draft.id ? draft : m));
+    // In a plain chat the code the answer produced is filed into the conversation's own
+    // workspace, under a folder named after the chat – so nothing the model wrote is ever
+    // lost in the scroll-back, and the side panel has something real to show.
+    if (!modes.agent && !draft.error && draft.content && id) setTimeout(() => void fileCodeBlocks(id, draft.content), 0);
     const firstUser = final.find((m) => m.role === "user");
     let t = titleRef.current;
     if (t === "New chat" && firstUser) {
@@ -260,7 +290,7 @@ export function Playground() {
         .then((r) => { if (r.text && chatIdRef.current === id) { setTitle(r.text); save(id, msgsRef.current, r.text); } })
         .catch(() => {});
     }
-  }, [modes, opts, save]);
+  }, [modes, opts, save, fileCodeBlocks]);
 
   const send = async (text = input, extra?: Partial<typeof modes>) => {
     if (streaming) return;
@@ -404,6 +434,14 @@ export function Playground() {
     if (files.length) { e.preventDefault(); addFiles(files.map((f, i) => (f.name && f.name !== "image.png" ? f : new File([f], `screenshot-${Date.now()}-${i}.${(f.type.split("/")[1] || "png").replace("jpeg", "jpg")}`, { type: f.type })))); }
   };
 
+  /**
+   * Write the code blocks of an answer into the conversation's workspace.
+   *
+   * The blocks land under a folder named after the chat title, so each conversation owns one
+   * folder and the files in it are exactly the files that conversation produced. A block that
+   * names its file (`html path=index.html`) keeps that name; the others are named from their
+   * language.
+   */
   /* ---------- workspace ---------- */
   // Keep track of the project this conversation's files live in, so the side panel shows the
   // right folder and repeated saves land in the same place.

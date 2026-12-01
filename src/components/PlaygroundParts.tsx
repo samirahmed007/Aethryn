@@ -337,7 +337,11 @@ function MessageViewBase({ m, last, speaking, onEdit, onDelete, onResend, onRege
           </div>
           <Btn title={speaking ? "Stop reading" : "Read aloud"} active={speaking} onClick={() => onSpeak(m.id, shown)}>{speaking ? <VolumeX size={14} /> : <Volume2 size={14} />}</Btn>
           <Btn title="Regenerate" onClick={() => onRegen(m.id)}><RefreshCw size={14} /></Btn>
-          {(m.finish === "length" || m.finish === "step_limit" || m.finish === "aborted") && last && <button className="btn btn-sm ml-1" onClick={onContinue}><Play size={12} /> Continue</button>}
+          {(m.finish === "length" || m.finish === "step_limit" || m.finish === "aborted" || m.finish === "budget") && last && (
+            <button className="btn btn-sm btn-primary ml-1" onClick={onContinue}>
+              <Play size={12} /> Continue{(m.finish === "budget" || m.finish === "length") ? " the task" : ""}
+            </button>
+          )}
           <Btn title="Good response" active={m.feedback === "up"} onClick={() => onFeedback(m.id, "up")}><ThumbsUp size={14} className={m.feedback === "up" ? "fill-current" : ""} /></Btn>
           <Btn title="Bad response" active={m.feedback === "down"} onClick={() => onFeedback(m.id, "down")}><ThumbsDown size={14} className={m.feedback === "down" ? "fill-current" : ""} /></Btn>
           <Btn title="Delete" danger onClick={() => onDelete(m.id)}><Trash2 size={14} /></Btn>

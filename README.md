@@ -184,6 +184,21 @@ The conversation's **revision** (`epoch`) is what keeps this honest. Editing or 
 turn changes the revision, and the memory of the old revision is dropped — a new request starts
 from a clean slate, on purpose.
 
+### A turn that runs out of time is never lost
+
+On a serverless host every request has a hard time limit, and a function that is killed there
+loses whatever it was still writing. Aethryn's engine watches its own clock instead: **just
+before the wall** it wraps the turn up cleanly — the partial answer and every completed step are
+stored, and the client is told to continue.
+
+Press **Continue** and the next request picks the task up from the stored transcript: the model
+sees the partial answer it already wrote, continues from that exact character, and anything it
+repeats is dropped before it reaches the screen. This works in **agent mode and in a plain
+chat** — the memory is not an agent-only feature.
+
+The budget is 50 s on a serverless host (one second of margin under the 60 s function limit),
+`AETHRYN_TURN_BUDGET_MS` overrides it, and a self-hosted install runs without one.
+
 ### One workspace, never two copies
 
 A conversation works in exactly one folder: the chat sandbox, or the project it has been bound
@@ -227,6 +242,7 @@ files.
 | Panel | What it does |
 |---|---|
 | **Files** | The live tree of the folder the agent is working in. New file, upload, delete, all reflected while the agent works. Every folder is open unless you close it yourself. |
+| **Chats** | In the Workspace page, every conversation that produced files — a plain chat's code is filed there automatically, under a folder named after the chat. |
 | **Code** | A real editor — line numbers, syntax highlighting, editable, with an explicit **Save**. `Ctrl+S` saves too. Several files stay open at once, in tabs, and an unsaved edit survives switching to another file. |
 | **Preview** | Serves the folder over HTTP and shows the page in a sandboxed frame. A `<base>` element is injected so relative assets resolve. The address bar shows what is really being served, with a reload and a copy-link button. **Run the build** executes the project's own `npm run build`. |
 | **Terminal** | Every command the agent runs, with its output, streamed live. You can also type and run commands yourself in the same folder. |
@@ -235,6 +251,11 @@ files.
 The panel resizes, collapses, and follows the conversation: in agent mode it shows the sandbox the
 agent is working in, and in a normal chat it shows the project the conversation's files were
 saved into.
+
+In a **plain chat** (agent mode off) every answer's code blocks are filed into the
+conversation's own workspace automatically, under a folder named after the chat — nothing the
+model writes is ever lost in the scroll-back, and the side panel has something real to show.
+The **Workspace page** lists those chat folders in its *Chats* tab.
 
 **One folder, never two copies.** A sandbox can be filed under a project with **File under a
 project** in the footer. The files are *moved*, not copied, and the conversation is bound to that

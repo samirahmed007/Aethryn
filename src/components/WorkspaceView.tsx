@@ -5,6 +5,7 @@ import {
   Layers, Pencil, Play, Plus, RefreshCw, Rocket, Search, Square, Terminal, Trash2, Upload, Wand2, X,
 } from "lucide-react";
 import { CodeViewer, type CodeFile } from "./CodeViewer";
+import { SessionFilesPanel } from "./SessionFiles";
 import { Empty, Modal, PageHeader, PanelToggle, Spinner, Tabs, Toggle, cx, useToast } from "./ui";
 import { api, fmtBytes, useLocalStorage } from "@/lib/client";
 import type { SkillRow } from "@/lib/types";
@@ -32,7 +33,7 @@ const IMG = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
  * skills that shape how the agent works.
  */
 export function WorkspaceView() {
-  const [tab, setTab] = useState<"projects" | "terminal" | "skills">("projects");
+  const [tab, setTab] = useState<"projects" | "chats" | "terminal" | "skills">("projects");
   return (
     <div className="h-full overflow-y-auto md:overflow-hidden">
       <div className="mx-auto flex h-full max-w-[1600px] flex-col p-4 md:p-6">
@@ -40,9 +41,9 @@ export function WorkspaceView() {
           icon={<FolderCode size={20} />}
           title="Workspace"
           subtitle="Named projects with real files – browse them, edit them, preview them and publish them."
-          actions={<Tabs value={tab} onChange={setTab} tabs={[{ id: "projects", label: "Projects" }, { id: "terminal", label: "Terminal" }, { id: "skills", label: "Skills" }]} />}
+          actions={<Tabs value={tab} onChange={setTab} tabs={[{ id: "projects", label: "Projects" }, { id: "chats", label: "Chats" }, { id: "terminal", label: "Terminal" }, { id: "skills", label: "Skills" }]} />}
         />
-        <div className="min-h-0 flex-1">{tab === "projects" ? <Projects /> : tab === "terminal" ? <Term /> : <Skills />}</div>
+        <div className="min-h-0 flex-1">{tab === "projects" ? <Projects /> : tab === "chats" ? <Chats /> : tab === "terminal" ? <Term /> : <Skills />}</div>
       </div>
     </div>
   );
@@ -329,6 +330,80 @@ function Projects() {
 }
 
 /* -------------------------------------------------------------------------- */
+/* --------------------------------- chats ---------------------------------- */
+
+type ChatFiles = { id: string; files: number; size: number; updatedAt: number };
+
+/**
+ * The files the conversations produced.
+ *
+ * Every conversation owns a workspace, and in a plain chat the code an answer wrote is filed
+ * there under a folder named after the chat. This panel lists those folders so the work stays
+ * reachable after the scroll-back is gone.
+ */
+function Chats() {
+  const toast = useToast();
+  const [list, setList] = useState<ChatFiles[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [q, setQ] = useState("");
+  const [open, setOpen] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const r = await api<{ sessions: ChatFiles[] }>("/api/sessions", { quiet: true });
+      setList(r.sessions ?? []);
+    } catch (e) {
+      toast((e as Error).message, "err");
+    } finally {
+      setLoading(false);
+    }
+  }, [toast]);
+
+  useEffect(() => {
+    const t = setTimeout(() => void load(), 0);
+    return () => clearTimeout(t);
+  }, [load]);
+
+  const shown = list.filter((c) => c.id.toLowerCase().includes(q.toLowerCase()));
+
+  return (
+    <div className="grid min-h-0 grid-cols-1 gap-4 md:grid-cols-[280px_1fr]">
+      <div className="panel flex min-h-0 flex-col overflow-hidden">
+        <div className="flex items-center gap-2 border-b border-line px-3 py-2">
+          <Search size={13} className="text-faint" />
+          <input className="min-w-0 flex-1 bg-transparent text-[12.5px] outline-none placeholder:text-faint" placeholder="Search chats…" value={q} onChange={(e) => setQ(e.target.value)} />
+          <button className="btn btn-ghost btn-icon btn-sm !h-6 !w-6" title="Refresh" onClick={() => void load()}><RefreshCw size={12} className={loading ? "animate-spin" : ""} /></button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          {loading && !list.length && <div className="grid place-items-center py-8"><Spinner size={16} /></div>}
+          {shown.map((c) => (
+            <button
+              key={c.id}
+              onClick={() => setOpen(c.id)}
+              className={cx("group mb-1 flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left", open === c.id ? "bg-accent/12 text-accent2" : "hover:bg-panel2")}
+            >
+              <Layers size={14} className="flex-none text-accent2" />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[12.5px] font-medium">{c.id}</span>
+                <span className="block text-[10.5px] text-faint">{c.files} file{c.files === 1 ? "" : "s"} · {fmtBytes(c.size)} · {new Date(c.updatedAt).toLocaleDateString()}</span>
+              </span>
+            </button>
+          ))}
+          {!loading && !shown.length && <div className="px-3 py-8 text-center text-[12px] leading-relaxed text-faint">No chat files yet.<br />Ask for something in the Playground – the code it writes is filed here, under the name of the chat.</div>}
+        </div>
+      </div>
+      <div className="panel min-h-0 overflow-hidden">
+        {open ? (
+          <SessionFilesPanel sessionId={open} open={!!open} onClose={() => setOpen("")} onError={(m) => m && toast(m, "err")} />
+        ) : (
+          <Empty icon={<Layers size={22} />} title="Pick a chat" hint="Its workspace opens here: the files it produced, with a preview for pages." />
+        )}
+      </div>
+    </div>
+  );
+}
+
 /*                                  terminal                                   */
 /* -------------------------------------------------------------------------- */
 
