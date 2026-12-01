@@ -1,4 +1,7 @@
 "use client";
+/* eslint-disable @next/next/no-img-element -- The images here are the user's own files: data
+   URLs from a paste or a drop, and files served by the media API. next/image cannot
+   optimise either of them, and it would only add a proxy in front of the app. */
 import { memo, useEffect, useState } from "react";
 import { Archive, Bot, Brain, Check, Copy, Download, FileText, Globe, ImageIcon, ListChecks, Pencil, RefreshCw, RotateCcw, Scissors, Search, SquareTerminal, Target, ThumbsDown, ThumbsUp, Trash2, Volume2, VolumeX, Wand2, X, CornerDownRight, Play, TriangleAlert, Sparkles, FilePen, FileDown, Save } from "lucide-react";
 import { Disclosure, SelectChevron } from "./icons";
