@@ -548,6 +548,8 @@ export async function runChat(requested: string, body: Record<string, unknown>, 
         const m =
           blob.match(/(?:retry|try again|wait)[^0-9]{0,32}(\d+)\s*(?:s|sec|secs|seconds|m|min|mins|minutes)?/i) ??
           blob.match(/retry-after["'\s:=]+(\d+)/i);
+        // "Retry in a second" carries no number at all.
+        if (!m && /(?:retry|try again)[^.0-9]{0,20}\b(?:a|one) second/i.test(blob)) return 1;
         if (!m) return NaN;
         const n = Number(m[1]);
         if (Number.isNaN(n)) return NaN;
@@ -560,7 +562,11 @@ export async function runChat(requested: string, body: Record<string, unknown>, 
       if (w <= 120) {
         await addLog("warn", src, `All providers are rate-limited – waiting ${w}s and retrying (${round + 1}/3).`, { requested });
         opts.onWait?.(w, real[0].reason);
-        await sleep(w * 1000);
+        // The wait ends early if the caller gives up or the turn's budget runs out.
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, w * 1000);
+          opts.signal?.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+        });
         if (opts.signal?.aborted) throw new RouterError("Request cancelled.", 499, failures);
         return runChat(requested, body, { ...opts, _round: round + 1 });
       }

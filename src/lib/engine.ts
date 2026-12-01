@@ -171,10 +171,38 @@ const resumePrompt = (partial: string) => {
 const DEDUPE_WINDOW = 16384;
 
 /**
+ * How many leading characters of a continuation are held back before they are shown.
+ *
+ * Kept small on purpose: a continuation held for 16 KB shows the user nothing for most of a
+ * minute. A model that restarts from the top copies text verbatim, so a short window is enough
+ * to recognise the repeat.
+ */
+const DEDUPE_HOLD = 320;
+
+/**
  * Assumed context window for models whose real limit is not in the catalogue. Deliberately
  * conservative: condensing slightly early is invisible, running out of context is not.
  */
 const DEFAULT_CONTEXT_ASSUMPTION = 32768;
+
+/**
+ * Yields the events of a provider stream until the turn's budget is spent.
+ *
+ * A stream that has gone quiet never produces the next event, so a check made between events
+ * is not enough: the wait itself has to end when the budget does.
+ */
+async function* withDeadline<T>(source: AsyncIterable<T>, deadline: Promise<null> | null, onStop: () => void): AsyncGenerator<T> {
+  const it = source[Symbol.asyncIterator]();
+  for (;;) {
+    const step = deadline ? await Promise.race([it.next(), deadline]) : await it.next();
+    if (step === null) {
+      onStop();
+      return;
+    }
+    if (step.done) return;
+    yield step.value;
+  }
+}
 
 /**
  * Find the longest suffix of `prev` that is also a prefix of `buf`.
@@ -540,7 +568,18 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   // because there the platform kills the function at maxDuration with no warning.
   const envBudget = Number(process.env.AETHRYN_TURN_BUDGET_MS) || 0;
   const TIME_BUDGET = envBudget ? Math.max(5_000, envBudget) : serverlessHost ? 50_000 : 0;
-  const outOfTime = () => TIME_BUDGET > 0 && Date.now() - started > TIME_BUDGET;
+  // The budget as a signal: it fires the moment the time is spent, even while the provider is
+  // silent, so the turn can finish cleanly instead of waiting for the next event.
+  const budgetSignal = TIME_BUDGET > 0 ? AbortSignal.timeout(Math.max(1, TIME_BUDGET - (Date.now() - started))) : undefined;
+  const outOfTime = () => !!budgetSignal && (budgetSignal.aborted || Date.now() - started > TIME_BUDGET);
+  const budgetReached = budgetSignal
+    ? new Promise<null>((resolve) => {
+        if (budgetSignal.aborted) resolve(null);
+        else budgetSignal.addEventListener("abort", () => resolve(null), { once: true });
+      })
+    : null;
+  // What a provider call may use: the caller's cancel and the budget, whichever comes first.
+  const providerSignal = budgetSignal ? (signal ? AbortSignal.any([signal, budgetSignal]) : budgetSignal) : signal;
 
   /* ---------------------------------------------------------------- */
   /*  Keeping the memory of the task                                     */
@@ -739,7 +778,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       try {
         run = await runChat(req.model, body, {
           stream: true,
-          signal,
+          signal: providerSignal,
           needs,
           source: "playground",
           thinking: thinkingOn,
@@ -749,6 +788,11 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       } catch (e) {
         const re = e as RouterError;
         yield* flush();
+        // The provider call was cut short by the budget, not by the user or by a failure.
+        if (!signal?.aborted && outOfTime()) {
+          yield* wrapUpForBudget("", 0);
+          break;
+        }
         const f = re.failures ?? [];
         if (re.status === 413 || (f.length && f.every((x) => x.kind === "context" || x.kind === "skipped") && f.some((x) => x.kind === "context"))) {
           if (compactions < 12) {
@@ -797,11 +841,13 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       let buffer = "";
       let released = false;
       try {
-        for await (const ev of streamEvents(run.res)) {
+        for await (const ev of withDeadline(streamEvents(run.res), budgetReached, () => {
+          budgetStop = true;
+        })) {
           if (ev.type === "text") {
             if (contTurn && !released) {
               buffer += ev.d;
-              if (buffer.length < DEDUPE_WINDOW) continue;
+              if (buffer.length < DEDUPE_HOLD) continue;
               const stripped = stripRepeatedPrefix(buffer, carried);
               buffer = "";
               released = true;
@@ -832,28 +878,38 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
             usageOut += ev.completion;
           }
           if (signal?.aborted) break;
-          if (outOfTime()) {
-            budgetStop = true;
-            break;
-          }
         }
       } catch (e) {
-        if (signal?.aborted) {
+        if (budgetSignal?.aborted && !signal?.aborted) {
+          // The budget closed the stream on purpose – that is not a failed provider.
+          budgetStop = true;
+        } else if (signal?.aborted) {
           finishReason = "aborted";
           break;
+        } else {
+          broke = true;
+          await addLog("warn", "playground", `Stream interrupted on ${lab.providerName} · ${lab.model}: ${(e as Error).message}`, { provider: lab.provider, model: lab.model });
+          // The provider answered with HTTP 200 but then dropped mid-stream. Treat it as a
+          // real failure so the next attempt is routed to a different provider instead of
+          // hammering the same broken endpoint.
+          try {
+            const { recordFailure } = await import("./health");
+            void recordFailure(lab.provider, `Stream interrupted: ${(e as Error).message}`);
+          } catch {
+            /* health bookkeeping is best-effort */
+          }
+          yield { t: "notice", level: "warn", message: `Stream interrupted (${(e as Error).message}). Resuming from the next provider without losing the text so far…`, transient: true };
         }
-        broke = true;
-        await addLog("warn", "playground", `Stream interrupted on ${lab.providerName} · ${lab.model}: ${(e as Error).message}`, { provider: lab.provider, model: lab.model });
-        // The provider answered with HTTP 200 but then dropped mid-stream. Treat it as a
-        // real failure so the next attempt is routed to a different provider instead of
-        // hammering the same broken endpoint.
-        try {
-          const { recordFailure } = await import("./health");
-          void recordFailure(lab.provider, `Stream interrupted: ${(e as Error).message}`);
-        } catch {
-          /* health bookkeeping is best-effort */
+      }
+      // Text still held back for the de-duplication check is part of the answer; it is shown
+      // and kept when the turn stops here, instead of being dropped.
+      if ((budgetStop || signal?.aborted) && !released && buffer) {
+        const held = stripRepeatedPrefix(buffer, carried);
+        if (held.text) {
+          acc += held.text;
+          outChars += held.text.length;
+          yield { t: "text", d: held.text };
         }
-        yield { t: "notice", level: "warn", message: `Stream interrupted (${(e as Error).message}). Resuming from the next provider without losing the text so far…`, transient: true };
       }
       if (signal?.aborted) {
         finishReason = "aborted";

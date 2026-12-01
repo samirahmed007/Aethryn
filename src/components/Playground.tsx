@@ -344,7 +344,28 @@ export function Playground() {
   };
   const del = (id: string) => { const next = messages.filter((m) => m.id !== id); setMessages(next); save(chatId, next); };
   const feedback = (id: string, v: "up" | "down") => { const next = messages.map((m) => (m.id === id ? { ...m, feedback: m.feedback === v ? undefined : v } : m)); setMessages(next); save(chatId, next); };
-  const retry = () => { const last = messages[messages.length - 1]; if (last?.role === "assistant") regen(last.id); };
+  // A partial answer is continued, never thrown away: "retry" on a cut-off answer picks up where it stopped.
+  const retry = () => {
+    const last = messages[messages.length - 1];
+    if (last?.role !== "assistant") return;
+    if (last.content && last.finish && last.finish !== "stop") continueGen();
+    else regen(last.id);
+  };
+  // A turn that stopped because its time budget ran out carries on by itself, so a long task
+  // finishes in the same answer. Capped, so a model that never finishes cannot loop forever.
+  const autoConts = useRef(0);
+  useEffect(() => {
+    if (streaming) return;
+    const last = messages[messages.length - 1];
+    if (last?.role !== "assistant" || last.finish !== "budget" || last.error) {
+      autoConts.current = 0;
+      return;
+    }
+    if (autoConts.current >= 40) return;
+    autoConts.current++;
+    continueGen();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [streaming, messages]);
 
   /* ---------- text to speech ---------- */
   const speak = (id: string, text: string) => {

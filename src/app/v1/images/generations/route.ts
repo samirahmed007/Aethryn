@@ -1,6 +1,5 @@
-import fs from "node:fs";
 import { authGateway, oaiError } from "@/lib/auth";
-import { createMediaJobs, awaitJob, mediaPath } from "@/lib/media";
+import { createMediaJobs, awaitJob, readMedia } from "@/lib/media";
 import { ensureSeed } from "@/lib/store";
 
 export const dynamic = "force-dynamic";
@@ -20,6 +19,8 @@ export async function POST(req: Request) {
   const ok = rows.filter((r) => r.status === "done");
   if (!ok.length) return oaiError(502, rows[0]?.error || "Image generation failed.", "upstream_error");
   const origin = new URL(req.url).origin;
-  const data = ok.map((r) => (b.response_format === "url" ? { url: `${origin}/api/media/file/${r.file}`, model: r.model } : { b64_json: fs.readFileSync(mediaPath(r.file)).toString("base64"), model: r.model }));
+  const data = await Promise.all(
+    ok.map(async (r) => (b.response_format === "url" ? { url: `${origin}/api/media/file/${r.file}`, model: r.model } : { b64_json: ((await readMedia(r.file)) ?? Buffer.alloc(0)).toString("base64"), model: r.model })),
+  );
   return Response.json({ created: Math.floor(Date.now() / 1000), data });
 }

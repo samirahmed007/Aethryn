@@ -1,12 +1,27 @@
-import fs from "node:fs";
 import path from "node:path";
 import { db } from "@/db";
 import { mediaItems } from "@/db/schema";
 import { eq } from "drizzle-orm";
 import { addLog, recordRequest } from "./store";
 import { authHeaders, classify, joinUrl, providerUrl, resolvePlan, sleep, type Kind, type Provider, type Target } from "./router";
+import { getStore } from "./ws-store";
 
-export const MEDIA_DIR = path.resolve(/* turbopackIgnore: true */ process.cwd(), "data", "media");
+/**
+ * Generated media is kept in the workspace store under its own root, not in a folder next to the
+ * code. The store is the disk on a self-hosted install and the database on a serverless host:
+ * a serverless deployment cannot write into its own folder, and two instances never share a disk.
+ */
+export const MEDIA_ROOT = "studio:generated";
+const mediaName = (file: string) => path.basename(file);
+export async function writeMedia(file: string, data: Buffer) {
+  await getStore().write(MEDIA_ROOT, mediaName(file), data);
+}
+export async function readMedia(file: string): Promise<Buffer | null> {
+  return getStore().read(MEDIA_ROOT, mediaName(file));
+}
+export async function removeMedia(file: string) {
+  await getStore().remove(MEDIA_ROOT, mediaName(file)).catch(() => {});
+}
 
 export type MediaParams = {
   prompt: string;
@@ -410,7 +425,6 @@ const jobs = (g.__aethJobs ??= new Map());
  * workspace, so generated media ends up next to the project it belongs to.
  */
 export async function createMediaJobs(kind: Kind, requestedModel: string, params: MediaParams, count = 1, parentId = "", collection = "") {
-  fs.mkdirSync(MEDIA_DIR, { recursive: true });
   const ids: string[] = [];
   for (let i = 0; i < Math.max(1, Math.min(count, 8)); i++) {
     const id = crypto.randomUUID();
@@ -444,19 +458,18 @@ async function runJob(id: string, kind: Kind, requested: string, params: MediaPa
         const out = await runTarget(kind, t, params, progress);
         const ext = extFor(out.mime, kind);
         const file = `${id}.${ext}`;
-        fs.writeFileSync(path.join(MEDIA_DIR, file), out.data);
+        await writeMedia(file, out.data);
         if (collection) {
           // Keep a copy in the workspace collection so the asset belongs to a project.
           try {
-            const { projectDir } = await import("./projects");
-            const { getProject } = await import("./projects");
+            const { getProject, projectKey } = await import("./projects");
             const col = await getProject(collection);
             if (col) {
-              const dir = projectDir(col.id, "media");
-              fs.mkdirSync(dir, { recursive: true });
+              const store = getStore();
+              const root = projectKey(col.id, "media");
               const safeName = `${String(params.prompt ?? "asset").slice(0, 40).replace(/[^\w\s-]+/g, "").trim().replace(/\s+/g, "-") || "asset"}.${ext}`;
-              fs.writeFileSync(path.join(dir, safeName), out.data);
-              fs.writeFileSync(path.join(dir, `${safeName}.prompt.txt`), `${params.prompt}
+              await store.write(root, safeName, out.data);
+              await store.write(root, `${safeName}.prompt.txt`, `${params.prompt}
 
 model: ${t.modelId}
 provider: ${p.name}
@@ -497,11 +510,6 @@ export async function awaitJob(id: string, timeoutMs = 35 * 60_000) {
     if (Date.now() - t0 > timeoutMs) throw new Error("Timed out waiting for media job.");
     await sleep(1000);
   }
-}
-
-export function mediaPath(file: string) {
-  const p = path.join(MEDIA_DIR, path.basename(file));
-  return p;
 }
 
 export { joinUrl };

@@ -37,6 +37,15 @@ export function storeBackend(): "fs" | "db" {
   return IS_SERVERLESS ? "db" : "fs";
 }
 
+function isValidUtf8(buf: Buffer): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(buf);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** The maximum size of a single file kept in the database store (8 MB). */
 export const MAX_DB_FILE = 8 * 1024 * 1024;
 
@@ -75,7 +84,7 @@ export interface WorkspaceStore {
 export function fsDirFor(root: string): string {
   const [kind, ...rest] = root.split(":");
   const id = rest.join(":");
-  const area = kind === "media" ? "media" : kind === "session" ? "sessions" : kind === "patch" ? "patches" : "projects";
+  const area = kind === "media" ? "media" : kind === "session" ? "sessions" : kind === "patch" ? "patches" : kind === "studio" ? "studio" : "projects";
   return path.join(storageBase(), area, id);
 }
 
@@ -231,7 +240,9 @@ const dbStore: WorkspaceStore = {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
     if (buf.length > MAX_DB_FILE) throw new Error(`That file is larger than ${Math.round(MAX_DB_FILE / 1024 / 1024)} MB, which the database store cannot hold.`);
 
-    const isBinary = buf.subarray(0, 4000).includes(0);
+    // Binary data is kept as base64. Text is anything with no NUL bytes that is valid UTF-8; a
+    // lossy UTF-8 decode would silently corrupt an image or archive.
+    const isBinary = buf.subarray(0, 4000).includes(0) || !isValidUtf8(buf);
     const content = isBinary ? buf.toString("base64") : buf.toString("utf8");
     const encoding = isBinary ? "base64" : "utf8";
 
