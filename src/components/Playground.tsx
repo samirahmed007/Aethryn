@@ -136,6 +136,11 @@ export function Playground() {
         .then((r) => {
           setChatId(last);
           setTitle(r.chat.title);
+          // The revision and the project belong to the conversation. Without them a reload
+          // would start a new revision – and the agent would restart the task instead of
+          // continuing it – and the panel would lose the folder the work lives in.
+          epochRef.current = r.chat.epoch ?? 0;
+          setProjectId(r.chat.projectId ?? "");
           setMessages(r.messages);
           setTimeout(() => scroller.current?.scrollTo({ top: scroller.current.scrollHeight }), 80);
         })
