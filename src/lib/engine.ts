@@ -840,7 +840,10 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   // wrapping-up path can be tested anywhere. Otherwise only a serverless host needs one,
   // because there the platform kills the function at maxDuration with no warning.
   const envBudget = Number(process.env.AETHRYN_TURN_BUDGET_MS) || 0;
-  const TIME_BUDGET = envBudget ? Math.max(5_000, envBudget) : serverlessHost ? 50_000 : 0;
+  // The budget sits well under the 60 seconds a serverless function is given. The rest is
+  // room for the last events to be written and for the answer to be saved, so a segment
+  // always ends by itself instead of being killed half way.
+  const TIME_BUDGET = envBudget ? Math.max(5_000, envBudget) : serverlessHost ? 45_000 : 0;
   // The budget as a signal: it fires the moment the time is spent, even while the provider is
   // silent, so the turn can finish cleanly instead of waiting for the next event.
   const budgetSignal = TIME_BUDGET > 0 ? AbortSignal.timeout(Math.max(1, TIME_BUDGET - (Date.now() - started))) : undefined;
