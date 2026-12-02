@@ -94,10 +94,39 @@ export async function loadAgentSession(id: string): Promise<AgentSession | null>
   }
 }
 
+/**
+ * Fits the transcript into the space the database has for it.
+ *
+ * The oldest messages are dropped, because the newest ones are what the work continues from.
+ * The result is always valid JSON: cutting the text of the column would leave a half-written
+ * document, and the whole memory would be lost when it is read back.
+ */
+function fitTranscript(transcript: AgentMessage[]): string {
+  let out = JSON.stringify(transcript);
+  if (out.length <= MAX_TRANSCRIPT_CHARS) return out;
+  // Messages are dropped from the front until the rest fits.
+  let list = transcript.slice();
+  while (list.length > 1) {
+    list = list.slice(Math.max(1, Math.ceil(list.length / 10)));
+    out = JSON.stringify(list);
+    if (out.length <= MAX_TRANSCRIPT_CHARS) return out;
+  }
+  // A single message that is too large is cut down to its newest part.
+  const last = list[list.length - 1];
+  if (last && typeof last.content === "string") {
+    let text = last.content;
+    while (text.length > 1000 && JSON.stringify([{ ...last, content: text }]).length > MAX_TRANSCRIPT_CHARS) {
+      text = text.slice(Math.ceil(text.length / 2));
+    }
+    return JSON.stringify([{ ...last, content: text }]);
+  }
+  return "[]";
+}
+
 /** Write the memory of a conversation. */
 export async function saveAgentSession(s: AgentSession): Promise<void> {
   if (!s.id) return;
-  const transcript = JSON.stringify(s.transcript).slice(0, MAX_TRANSCRIPT_CHARS);
+  const transcript = fitTranscript(s.transcript);
   const values = {
     epoch: s.epoch,
     transcript,

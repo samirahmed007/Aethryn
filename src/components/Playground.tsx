@@ -100,20 +100,6 @@ export function Playground() {
   }, []);
   useEffect(() => { const t = setTimeout(() => loadChats(q), q ? 250 : 0); return () => clearTimeout(t); }, [q, loadChats]);
 
-  const openChat = useCallback(async (id: string) => {
-    if (streaming) return;
-    const r = await api<{ chat: Chat; messages: Msg[] }>(`/api/chats/${id}`);
-    setChatId(id);
-    setTitle(r.chat.title);
-    epochRef.current = r.chat.epoch ?? 0;
-    setProjectId(r.chat.projectId ?? "");
-    setMessages(r.messages.map((m) => ({ ...m, streaming: false })));
-    localStorage.setItem("aeth.pg.last", id);
-    stick.current = true;
-    setDrawer(false);
-    setTimeout(() => scroller.current?.scrollTo({ top: scroller.current.scrollHeight }), 50);
-  }, [streaming]);
-
   const newChat = useCallback(() => {
     if (streaming) abort.current?.abort();
     const id = uid();
@@ -144,6 +130,8 @@ export function Playground() {
           setProjectId(r.chat.projectId ?? "");
           setMessages(r.messages);
           setTimeout(() => scroller.current?.scrollTo({ top: scroller.current.scrollHeight }), 80);
+          // A turn that was still running when the browser closed is picked up again.
+          void attach(last);
         })
         .catch(() => newChat());
     } else {
@@ -198,28 +186,29 @@ export function Playground() {
   }, []);
 
 
-  const run = useCallback(async (history: Msg[], asst: Msg, cont = false) => {
-    const id = chatIdRef.current;
-    let draft: Msg = { ...asst, streaming: true, error: undefined, mode: { ...modes } };
-    let raf = 0;
-    let thinkStart = 0;
-    const flush = () => { raf = 0; const d = draft; setMessages((ms) => ms.map((m) => (m.id === d.id ? d : m))); };
-    const sched = () => { if (!raf) raf = requestAnimationFrame(flush); };
-    const ac = new AbortController();
-    abort.current = ac;
-    setStreaming(true);
-    stick.current = true;
-    const payload = history.map((m) => ({ role: m.role, content: m.content, attachments: m.role === "user" ? m.attachments : undefined }));
-    // A continuation is built on the server, in every mode: the server keeps the transcript of
-    // the conversation, resumes from the exact character the answer stopped at, and streams
-    // only the new text. The client keeps the partial answer it already shows and the two
-    // halves join seamlessly.
-    try {
-      const res = await fetch("/api/chat", { method: "POST", headers: { "content-type": "application/json" }, signal: ac.signal, body: JSON.stringify({ messages: payload, model: modelRef.current, mode: modes, sessionId: id, epoch: epochRef.current, resume: cont, options: { temperature: opts.temperature >= 0 ? opts.temperature : undefined, systemPrompt: opts.systemPrompt || undefined, language: opts.language } }) });
+  /**
+   * Reads the events of a job until it ends.
+   *
+   * The server keeps the events, so the reader can come and go: it picks up where it left
+   * off and misses nothing. A window that closes is simply opened again.
+   */
+  const watchJob = useCallback(async (
+    jobId: string,
+    token: string,
+    from: number,
+    onEvent: (ev: Record<string, any>) => void,
+    signal: AbortSignal,
+  ): Promise<number> => {
+    let cursor = from;
+    for (let attempt = 0; attempt < 500; attempt++) {
+      // The first window is opened right away; a closed one is opened again after a moment.
+      if (attempt) await new Promise((r) => setTimeout(r, 400));
+      const res = await fetch(`/api/jobs/${jobId}/events?after=${cursor}`, { headers: { "x-job-token": token }, signal });
       if (!res.ok || !res.body) throw new Error(`Server returned HTTP ${res.status}`);
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let buf = "";
+      let ended = false;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
@@ -231,41 +220,148 @@ export function Playground() {
           if (!line) continue;
           let ev: Record<string, any>;
           try { ev = JSON.parse(line); } catch { continue; }
-          switch (ev.t) {
-            case "start": draft = { ...draft, model: { provider: ev.provider, providerName: ev.providerName, model: ev.model, requested: ev.requested, via: ev.via } }; break;
-            case "text": if (thinkStart && !draft.thinkMs) draft = { ...draft, thinkMs: Date.now() - thinkStart }; draft = { ...draft, content: draft.content + ev.d }; break;
-            case "think": if (!thinkStart) thinkStart = Date.now(); draft = { ...draft, think: (draft.think ?? "") + ev.d }; break;
-            case "tool": { const t: ToolCall = { id: ev.id, name: ev.name, args: ev.args ?? {}, status: "running" }; draft = { ...draft, tools: [...(draft.tools ?? []).filter((x) => x.id !== t.id), t] }; break; }
-            case "tool_result": draft = { ...draft, tools: (draft.tools ?? []).map((x) => (x.id === ev.id ? { ...x, status: ev.ok ? "ok" : "error", output: ev.output, length: ev.length } : x)) }; break;
-            case "plan": draft = { ...draft, plan: ev.items }; break;
-            case "sources": { const have = new Set((draft.sources ?? []).map((s) => s.url)); draft = { ...draft, sources: [...(draft.sources ?? []), ...(ev.items as { title: string; url: string }[]).filter((s) => !have.has(s.url))] }; break; }
-            case "step": draft = { ...draft, steps: [...(draft.steps ?? []).filter((s) => s.id !== ev.id), { id: ev.id, label: ev.label, detail: ev.detail, status: ev.status }] }; break;
-            case "agent_start": draft = { ...draft, agentRuns: [...(draft.agentRuns ?? []), { agent: ev.agent, task: ev.task ?? "" }] }; break;
-            case "agent_end": draft = { ...draft, agentRuns: (draft.agentRuns ?? []).map((a, i) => (i === (draft.agentRuns ?? []).length - 1 ? { ...a, ok: ev.ok } : a)) }; break;
-            case "evaluation": draft = { ...draft, evaluations: [...(draft.evaluations ?? []), { expression: ev.expression, passed: !!ev.passed, evidence: ev.evidence }] }; break;
-            case "verification": draft = { ...draft, verification: { output: ev.output ?? "", ok: !!ev.ok } }; break;
-            case "todos": draft = { ...draft, todos: ev.items }; break;
-            case "goal": draft = { ...draft, goal: ev.text }; break;
-            case "compaction": draft = { ...draft, compaction: { before: ev.before, after: ev.after, level: ev.level } }; clientLog("info", "playground", `Context compacted ${Math.round(ev.before / 1000)}K → ${Math.round(ev.after / 1000)}K tokens`); break;
-            // The server ran out of its time budget and wrapped the turn up cleanly. The
-            // answer is kept as it is; Continue resumes from the stored transcript.
-            case "budget": draft = { ...draft, finish: "budget" }; clientLog("info", "playground", "The turn reached its time budget – press Continue to carry on."); break;
-            case "file": draft = { ...draft, files: [...(draft.files ?? []).filter((f) => f.path !== ev.path), { path: ev.path, name: ev.name, size: ev.size, description: ev.description }] }; break;
-            case "patch": {
-              const p = ev.patch as SessionPatch;
-              setPatchOpen(p);
-              draft = { ...draft, notices: [...(draft.notices ?? []), `Proposed a patch for ${p.path} – review and approve it to apply the change.`] };
-              break;
-            }
-            case "notice": draft = { ...draft, notices: [...(draft.notices ?? []), ev.message] }; if (ev.level === "warn") clientLog("warn", "playground", ev.message); break;
-            case "error": draft = { ...draft, error: { message: ev.message, reasons: ev.reasons ?? [] } }; clientLog("error", "playground", ev.message, { reasons: ev.reasons }); break;
-            case "done": draft = { ...draft, stats: { ms: ev.ms, promptTokens: ev.promptTokens, completionTokens: ev.completionTokens, steps: ev.steps, continuations: ev.continuations }, finish: ev.finish, plan: ev.plan?.length ? ev.plan : draft.plan }; break;
-          }
-          sched();
+          if (typeof ev.seq === "number") cursor = ev.seq;
+          if (ev.t === "done") ended = true;
+          onEvent(ev);
         }
+        if (ended) return cursor;
       }
+    }
+    return cursor;
+  }, []);
+
+  /**
+   * Applies one event of a turn to the answer that is being written.
+   *
+   * A turn that is picked up again after a reload goes through the same code, so the answer
+   * looks the same either way.
+   */
+  const applyEvent = useCallback((draft: Msg, ev: Record<string, any>, think: { start: number }): Msg => {
+    switch (ev.t) {
+      case "progress": clientLog("info", "playground", `The turn is carrying on in the background (segment ${ev.segment}).`); break;
+      case "start": return { ...draft, model: { provider: ev.provider, providerName: ev.providerName, model: ev.model, requested: ev.requested, via: ev.via } };
+      case "text": if (think.start && !draft.thinkMs) draft = { ...draft, thinkMs: Date.now() - think.start }; return { ...draft, content: draft.content + ev.d };
+      case "think": if (!think.start) think.start = Date.now(); return { ...draft, think: (draft.think ?? "") + ev.d };
+      case "tool": { const t: ToolCall = { id: ev.id, name: ev.name, args: ev.args ?? {}, status: "running" }; return { ...draft, tools: [...(draft.tools ?? []).filter((x) => x.id !== t.id), t] }; }
+      case "tool_result": return { ...draft, tools: (draft.tools ?? []).map((x) => (x.id === ev.id ? { ...x, status: ev.ok ? "ok" : "error", output: ev.output, length: ev.length } : x)) };
+      case "plan": return { ...draft, plan: ev.items };
+      case "sources": { const have = new Set((draft.sources ?? []).map((s) => s.url)); return { ...draft, sources: [...(draft.sources ?? []), ...(ev.items as { title: string; url: string }[]).filter((s) => !have.has(s.url))] }; }
+      case "step": return { ...draft, steps: [...(draft.steps ?? []).filter((s) => s.id !== ev.id), { id: ev.id, label: ev.label, detail: ev.detail, status: ev.status }] };
+      case "agent_start": return { ...draft, agentRuns: [...(draft.agentRuns ?? []), { agent: ev.agent, task: ev.task ?? "" }] };
+      case "agent_end": return { ...draft, agentRuns: (draft.agentRuns ?? []).map((a, i) => (i === (draft.agentRuns ?? []).length - 1 ? { ...a, ok: ev.ok } : a)) };
+      case "evaluation": return { ...draft, evaluations: [...(draft.evaluations ?? []), { expression: ev.expression, passed: !!ev.passed, evidence: ev.evidence }] };
+      case "verification": return { ...draft, verification: { output: ev.output ?? "", ok: !!ev.ok } };
+      case "todos": return { ...draft, todos: ev.items };
+      case "goal": return { ...draft, goal: ev.text };
+      case "compaction": clientLog("info", "playground", `Context compacted ${Math.round(ev.before / 1000)}K → ${Math.round(ev.after / 1000)}K tokens`); return { ...draft, compaction: { before: ev.before, after: ev.after, level: ev.level } };
+      // The server ran out of its time budget and wrapped the turn up cleanly. The
+      // answer is kept as it is; Continue resumes from the stored transcript.
+      case "budget": clientLog("info", "playground", "The turn reached its time budget – press Continue to carry on."); return { ...draft, finish: "budget" };
+      case "file": return { ...draft, files: [...(draft.files ?? []).filter((f) => f.path !== ev.path), { path: ev.path, name: ev.name, size: ev.size, description: ev.description }] };
+      case "patch": {
+        const p = ev.patch as SessionPatch;
+        setPatchOpen(p);
+        return { ...draft, notices: [...(draft.notices ?? []), `Proposed a patch for ${p.path} – review and approve it to apply the change.`] };
+      }
+      case "notice": if (ev.level === "warn") clientLog("warn", "playground", ev.message); return { ...draft, notices: [...(draft.notices ?? []), ev.message] };
+      case "error": clientLog("error", "playground", ev.message, { reasons: ev.reasons }); return { ...draft, error: { message: ev.message, reasons: ev.reasons ?? [] } };
+      case "done": return { ...draft, stats: { ms: ev.ms, promptTokens: ev.promptTokens, completionTokens: ev.completionTokens, steps: ev.steps, continuations: ev.continuations }, finish: ev.finish, plan: ev.plan?.length ? ev.plan : draft.plan };
+    }
+    return draft;
+  }, []);
+
+  /**
+   * Picks a running turn up again.
+   *
+   * The turn runs on the server, so it kept going while the browser was closed. The events
+   * are stored, so the answer is read from the beginning and the turn is watched again.
+   */
+  const attach = useCallback(async (chat: string) => {
+    if (streaming || abort.current) return;
+    let job: { id: string; token: string; status: string } | null = null;
+    try {
+      const r = await api<{ job: { id: string; token: string; status: string } | null }>(`/api/jobs?chatId=${encodeURIComponent(chat)}`, { quiet: true });
+      job = r.job;
+    } catch {
+      return;
+    }
+    if (!job?.id) return;
+    // The turn that is already running owns the conversation. The messages it wrote are
+    // read from the server, and the rest is watched as it is written.
+    const ac = new AbortController();
+    abort.current = ac;
+    setStreaming(true);
+    stick.current = true;
+    const asst: Msg = { id: `job-${job.id}`, role: "assistant", content: "", streaming: true };
+    setMessages((ms) => (ms.some((m) => m.id === asst.id) ? ms : [...ms, asst]));
+    let draft: Msg = asst;
+    let raf = 0;
+    const think = { start: 0 };
+    const flush = () => { raf = 0; const d = draft; setMessages((ms) => ms.map((m) => (m.id === d.id ? d : m))); };
+    const sched = () => { if (!raf) raf = requestAnimationFrame(flush); };
+    try {
+      await watchJob(job.id, job.token, 0, (ev) => { draft = applyEvent(draft, ev, think); sched(); }, ac.signal);
+      clientLog("info", "playground", "The turn that was still running has been picked up again.");
     } catch (e) {
-      if ((e as Error).name === "AbortError") draft = { ...draft, finish: "aborted" };
+      if ((e as Error).name !== "AbortError") {
+        draft = { ...draft, error: { message: (e as Error).message, reasons: [] } };
+        clientLog("error", "playground", `Could not pick the running turn up again: ${(e as Error).message}`);
+      }
+    }
+    if (raf) cancelAnimationFrame(raf);
+    draft = { ...draft, streaming: false };
+    setMessages((ms) => ms.map((m) => (m.id === draft.id ? draft : m)));
+    setStreaming(false);
+    abort.current = null;
+    await save(chat, msgsRef.current.map((m) => (m.id === draft.id ? draft : m)));
+  }, [streaming, watchJob, applyEvent, save]);
+
+  const openChat = useCallback(async (id: string) => {
+    if (streaming) return;
+    const r = await api<{ chat: Chat; messages: Msg[] }>(`/api/chats/${id}`);
+    setChatId(id);
+    setTitle(r.chat.title);
+    epochRef.current = r.chat.epoch ?? 0;
+    setProjectId(r.chat.projectId ?? "");
+    setMessages(r.messages.map((m) => ({ ...m, streaming: false })));
+    localStorage.setItem("aeth.pg.last", id);
+    stick.current = true;
+    setDrawer(false);
+    setTimeout(() => scroller.current?.scrollTo({ top: scroller.current.scrollHeight }), 50);
+    // A turn that was still running when the browser closed is picked up again.
+    void attach(id);
+  }, [streaming, attach]);
+
+  const run = useCallback(async (history: Msg[], asst: Msg, cont = false) => {
+    const id = chatIdRef.current;
+    let draft: Msg = { ...asst, streaming: true, error: undefined, mode: { ...modes } };
+    let raf = 0;
+    const think = { start: 0 };
+    const flush = () => { raf = 0; const d = draft; setMessages((ms) => ms.map((m) => (m.id === d.id ? d : m))); };
+    const sched = () => { if (!raf) raf = requestAnimationFrame(flush); };
+    const ac = new AbortController();
+    abort.current = ac;
+    setStreaming(true);
+    stick.current = true;
+    const payload = history.map((m) => ({ role: m.role, content: m.content, attachments: m.role === "user" ? m.attachments : undefined }));
+    // A continuation is built on the server, in every mode: the server keeps the transcript of
+    // the conversation, resumes from the exact character the answer stopped at, and streams
+    // only the new text. The client keeps the partial answer it already shows and the two
+    // halves join seamlessly.
+    // The turn runs on the server as a job, so it carries on even if this tab is closed. The
+    // watch below reads its events in order and can resume from any of them; Stop cancels the job.
+    let jobId = "";
+    let jobToken = "";
+    try {
+      const made = await fetch("/api/jobs", { method: "POST", headers: { "content-type": "application/json" }, signal: ac.signal, body: JSON.stringify({ messages: payload, model: modelRef.current, mode: modes, sessionId: id, epoch: epochRef.current, resume: cont, options: { temperature: opts.temperature >= 0 ? opts.temperature : undefined, systemPrompt: opts.systemPrompt || undefined, language: opts.language } }) });
+      if (!made.ok) throw new Error(`Server returned HTTP ${made.status}`);
+      ({ id: jobId, token: jobToken } = await made.json());
+      await watchJob(jobId, jobToken, 0, (ev) => { draft = applyEvent(draft, ev, think); sched(); }, ac.signal);
+    } catch (e) {
+      if ((e as Error).name === "AbortError") {
+        draft = { ...draft, finish: "aborted" };
+        if (jobId) void fetch(`/api/jobs/${jobId}/cancel`, { method: "POST", headers: { "x-job-token": jobToken }, keepalive: true }).catch(() => {});
+      }
       else { draft = { ...draft, error: { message: (e as Error).message, reasons: [] } }; clientLog("error", "playground", `Request failed: ${(e as Error).message}`); }
     }
     if (raf) cancelAnimationFrame(raf);
@@ -290,7 +386,7 @@ export function Playground() {
         .then((r) => { if (r.text && chatIdRef.current === id) { setTitle(r.text); save(id, msgsRef.current, r.text); } })
         .catch(() => {});
     }
-  }, [modes, opts, save, fileCodeBlocks]);
+  }, [modes, opts, save, fileCodeBlocks, watchJob, applyEvent]);
 
   const send = async (text = input, extra?: Partial<typeof modes>) => {
     if (streaming) return;

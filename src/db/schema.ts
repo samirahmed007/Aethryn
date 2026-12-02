@@ -284,6 +284,44 @@ export const mediaItems = pgTable(
  * in the database instead – durable, and shared between the routes that need it.
  */
 
+/**
+ * A chat turn that runs on the server.
+ *
+ * The browser only watches a turn; the turn itself is a job. Each job is run in short segments
+ * (one serverless invocation each). When a segment runs out of time it hands the job to the next
+ * segment, so a long answer or a long agent task is never cut off by a request timeout.
+ */
+export const turnJobs = pgTable(
+  "turn_jobs",
+  {
+    id: text("id").primaryKey(),
+    chatId: text("chat_id").notNull().default(""),
+    status: text("status").notNull().default("queued"), // queued | running | done | error | cancelled
+    req: jsonb("req").$type<Record<string, unknown>>().notNull().default({}),
+    token: text("token").notNull().default(""),
+    segments: integer("segments").notNull().default(0),
+    seq: integer("seq").notNull().default(0),
+    /** How many segments in a row ended without adding any new text. */
+    stalls: integer("stalls").notNull().default(0),
+    leaseUntil: timestamp("lease_until"),
+    finish: text("finish").notNull().default(""),
+    error: text("error").notNull().default(""),
+    createdAt: timestamp("created_at").notNull().defaultNow(),
+    updatedAt: timestamp("updated_at").notNull().defaultNow(),
+  },
+  (t) => [index("turn_jobs_updated_idx").on(t.updatedAt)],
+);
+
+export const turnEvents = pgTable(
+  "turn_events",
+  {
+    jobId: text("job_id").notNull(),
+    seq: integer("seq").notNull(),
+    ev: jsonb("ev").$type<Record<string, unknown>>().notNull().default({}),
+  },
+  (t) => [uniqueIndex("turn_events_job_seq_idx").on(t.jobId, t.seq)],
+);
+
 export const workspaceProjects = pgTable(
   "workspace_projects",
   {

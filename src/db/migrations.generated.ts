@@ -76,5 +76,24 @@ export const INLINE_MIGRATIONS: InlineMigration[] = [
       "ALTER TABLE \"chats\" ADD COLUMN \"project_id\" text DEFAULT '' NOT NULL;",
       "CREATE INDEX \"agent_sessions_updated_idx\" ON \"agent_sessions\" USING btree (\"updated_at\");"
     ]
+  },
+  {
+    "tag": "0004_shocking_harry_osborn",
+    "when": 1796124537131,
+    "hash": "41976dde86cdaef5a7d0fd5651a39f0cd9d3bbe9aa8abf3b952d47293e8e3191",
+    "statements": [
+      "CREATE TABLE \"turn_events\" (\n\t\"job_id\" text NOT NULL,\n\t\"seq\" integer NOT NULL,\n\t\"ev\" jsonb DEFAULT '{}'::jsonb NOT NULL\n);",
+      "CREATE TABLE \"turn_jobs\" (\n\t\"id\" text PRIMARY KEY NOT NULL,\n\t\"chat_id\" text DEFAULT '' NOT NULL,\n\t\"status\" text DEFAULT 'queued' NOT NULL,\n\t\"req\" jsonb DEFAULT '{}'::jsonb NOT NULL,\n\t\"token\" text DEFAULT '' NOT NULL,\n\t\"segments\" integer DEFAULT 0 NOT NULL,\n\t\"seq\" integer DEFAULT 0 NOT NULL,\n\t\"lease_until\" timestamp,\n\t\"finish\" text DEFAULT '' NOT NULL,\n\t\"error\" text DEFAULT '' NOT NULL,\n\t\"created_at\" timestamp DEFAULT now() NOT NULL,\n\t\"updated_at\" timestamp DEFAULT now() NOT NULL\n);",
+      "CREATE UNIQUE INDEX \"turn_events_job_seq_idx\" ON \"turn_events\" USING btree (\"job_id\",\"seq\");",
+      "CREATE INDEX \"turn_jobs_updated_idx\" ON \"turn_jobs\" USING btree (\"updated_at\");"
+    ]
+  },
+  {
+    "tag": "0005_turn_job_stalls",
+    "when": 1796130000000,
+    "hash": "69fd0cac4e5da487948a32aa58689191976480394dff35d417f65d7c26027d73",
+    "statements": [
+      "ALTER TABLE \"turn_jobs\" ADD COLUMN IF NOT EXISTS \"stalls\" integer DEFAULT 0 NOT NULL;"
+    ]
   }
 ];

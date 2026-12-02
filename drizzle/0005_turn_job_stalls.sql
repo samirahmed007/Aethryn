@@ -1,0 +1,1 @@
+ALTER TABLE "turn_jobs" ADD COLUMN IF NOT EXISTS "stalls" integer DEFAULT 0 NOT NULL;

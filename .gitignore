@@ -23,6 +23,10 @@ next-env.d.ts.timestamp
 .env*.local
 !.env.example
 
+# A local provider bootstrap file holds live API keys. It is never part of the repository.
+boot.json
+*.boot.json
+
 # Misc
 .DS_Store
 *.pem

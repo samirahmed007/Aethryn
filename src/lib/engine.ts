@@ -12,7 +12,7 @@ import { subAgent, subAgentPrompt, SUBAGENTS } from "./agent/subagents";
 import { rankSkills, type Skill } from "./agent/skills";
 import { webSearch, fetchUrl } from "./search";
 import { estimateCost } from "./pricing";
-import { looksTruncated } from "./output";
+import { looksTruncated, looksTruncatedAfter } from "./output";
 import { localAccess } from "./local-env";
 import { listMcpTools, callTool, ensureConnected, type McpServerConfig } from "./mcp";
 import { loadAgentSession, saveAgentSession, mergeTranscript, type AgentMessage, type AgentPlan, type AgentTodo } from "./agent-session";
@@ -42,13 +42,48 @@ export type ChatReq = {
    * instead of beginning a new task.
    */
   resume?: boolean;
+  /**
+   * The answer so far, when the turn continues one that was cut off.
+   *
+   * A server-side job runs in segments. Each segment gets the whole answer the job has produced
+   * so far, so the engine can tell a model that restarts from the top from one that really
+   * continues, and drop the repeated part instead of showing it twice.
+   *
+   * This is used to recognise a repeat – it is never put into the model's context.
+   */
+  priorText?: string;
+  /**
+   * The tail of the answer, carried into this segment as the context it continues from.
+   *
+   * Only the tail is carried: the answer itself is kept by the job, event by event, and can
+   * be as long as the task takes. Sending all of it again with every segment would build a
+   * request that no model could accept, so the context of a segment stays the same size
+   * however long the task runs.
+   */
+  carryText?: string;
+  /**
+   * The turn runs as a server-side job.
+   *
+   * A job carries on by itself, so the memory of the task is kept small enough for the work to
+   * continue for as long as it takes, and the turn never asks the user to press Continue.
+   */
+  job?: boolean;
 };
 
-type OAMsg = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string };
+type OAMsg = { role: string; content: unknown; tool_calls?: unknown; tool_call_id?: string; carry?: boolean };
 type Ev = Record<string, unknown>;
 
 /** A newline, kept in one place so the prompts stay readable. */
 const NL = "\n";
+
+/**
+ * What a turn that continues another one is told.
+ *
+ * It is a constant so it can be recognised in the memory of a session and left out of it:
+ * it is an instruction to the model, not something the user said.
+ */
+const RESUME_INSTRUCTION =
+  "Continue the task from exactly where you stopped. Do not repeat what you already did, do not restart the plan, do not ask what to do next – you already know what the task is.";
 
 const BASE_PROMPT = `You are a world-class AI assistant inside Aethryn. Be accurate, thorough and direct. Always produce COMPLETE outputs – never truncate, never write "rest of code here" or placeholders; if the answer is very long, keep going until it is finished.
 Formatting: use GitHub-flavoured Markdown. Put all code in fenced blocks with a language tag. When delivering files, give each its own fenced block and add the intended path in the fence info string, e.g. \`\`\`python path=src/app.py. For diagrams use \`\`\`mermaid. For web previews use complete self-contained \`\`\`html blocks.`;
@@ -86,6 +121,65 @@ const estimate = (msgs: OAMsg[]) =>
       })
       .join("\n"),
   );
+
+/**
+ * Keeps the memory of a job from growing without a bound.
+ *
+ * A job runs for as long as the task takes, and every segment adds the answer it wrote to
+ * the memory of the session. Left alone, that memory would grow until no model could accept
+ * the request any more. The prose of the answer is therefore dropped from the memory: the
+ * answer itself is kept by the job, event by event, and the next segment is given the tail
+ * of it as context. The tool transcript – which is the state of the work – is kept in full.
+ */
+function boundTranscript(msgs: OAMsg[], job: boolean): AgentMessage[] {
+  const out = msgs.filter((m) => m.role !== "system") as AgentMessage[];
+  if (!job) return out;
+  return out.filter((m) => {
+    // The instructions to carry on are not something the user said, so they are not kept.
+    if (m.role === "user" && isContinueInstruction(m.content)) return false;
+    // The prose of the answer is not kept: the answer itself is kept by the job, event by
+    // event, and the next segment is given its tail as the context it continues from.
+    if (m.role === "assistant" && !m.tool_calls) return false;
+    return true;
+  });
+}
+
+/**
+ * Whether a message is one of the instructions the engine gives itself.
+ *
+ * They are instructions to the model, not something the user said, so they do not belong in
+ * the memory of a conversation.
+ */
+function isContinueInstruction(content: unknown): boolean {
+  if (typeof content !== "string") return false;
+  return content === RESUME_INSTRUCTION || content.startsWith("Continue EXACTLY from where your previous message was cut off.");
+}
+
+/**
+ * Drops the oldest part of a conversation when the summary of it cannot be written.
+ *
+ * The summary is made by the model itself, so it can fail when the provider is down or out
+ * of quota. A task must not die because of that, so the oldest messages are simply dropped
+ * instead – the work continues, with less memory.
+ */
+function hardTrim(msgs: OAMsg[], budget: number): OAMsg[] {
+  const sys = msgs.filter((m) => m.role === "system");
+  const rest = msgs.filter((m) => m.role !== "system");
+  const kept: OAMsg[] = [];
+  for (let i = rest.length - 1; i >= 0; i--) {
+    const m = rest[i];
+    const copy: OAMsg = { ...m };
+    const text = typeof copy.content === "string" ? copy.content : JSON.stringify(copy.content ?? "");
+    // A single message that does not fit is cut down to its newest part.
+    if (estimate([...sys, ...kept, copy]) > budget && text.length > 4000) {
+      copy.content = text.slice(-Math.max(2000, Math.floor(budget * 2)));
+    }
+    kept.unshift(copy);
+    // The oldest message goes first, until the rest fits.
+    while (estimate([...sys, ...kept]) > budget && kept.length > 1) kept.shift();
+  }
+  return [...sys, ...kept];
+}
 
 async function summarizeChunks(model: string, text: string, what: string, signal?: AbortSignal): Promise<string> {
   const CH = 40000;
@@ -180,10 +274,118 @@ const DEDUPE_WINDOW = 16384;
 const DEDUPE_HOLD = 320;
 
 /**
- * Assumed context window for models whose real limit is not in the catalogue. Deliberately
- * conservative: condensing slightly early is invisible, running out of context is not.
+ * How much of the answer is carried into the next request as context.
+ *
+ * The answer itself is unlimited – a job keeps it event by event and saves it in full. Only
+ * the context the model sees is bounded, so a task that runs for hours does not build a
+ * request that no model could accept.
  */
-const DEFAULT_CONTEXT_ASSUMPTION = 32768;
+export const CARRY_WINDOW = 32_000;
+
+/**
+ * How many characters two texts share at their beginning.
+ */
+function commonPrefix(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return i;
+}
+
+/**
+ * Keeps the repeat a continuation produces out of the answer.
+ *
+ * A model that continues an answer normally picks up where it stopped, so the overlap sits at
+ * the seam and a short window finds it. A model that has lost track starts the answer from
+ * the top again, so the repeat sits at the *beginning* of the answer – which, for a long
+ * answer, is far outside that window. The whole answer is compared here, so the repeat is
+ * caught however long the answer is, and only genuinely new text reaches the user.
+ */
+class RepeatGuard {
+  /** The text held back while it is not yet known whether it is a repeat. */
+  private held = "";
+  /** True once the repeat has been recognised and the new text can flow. */
+  private open = false;
+  /** Where in the prior answer the model is replaying it, or -1 when it is not. */
+  private replayAt = -1;
+
+  /**
+   * @param full   the whole answer that was written before this continuation.
+   * @param seam   the tail of that answer, used to find an overlap at the seam.
+   */
+  constructor(private readonly full: () => string, private readonly seam: () => string) {}
+
+  /** Feeds a chunk of the continuation and returns the text that is genuinely new. */
+  push(chunk: string): { text: string; overlap: number } {
+    if (this.open) return { text: chunk, overlap: 0 };
+    // The model is replaying the answer from its beginning: the repeated characters are
+    // dropped one by one, until the model writes something that is not in the answer.
+    if (this.replayAt >= 0) {
+      const prior = this.full();
+      const cmp = prior.slice(this.replayAt, this.replayAt + chunk.length);
+      const n = commonPrefix(chunk, cmp);
+      this.replayAt += n;
+      if (n === chunk.length) return { text: "", overlap: n };
+      this.open = true;
+      this.replayAt = -1;
+      return { text: chunk.slice(n), overlap: n };
+    }
+    this.held += chunk;
+    // A little text is held back, so a repeat is recognised before the user ever sees it.
+    if (this.held.length < DEDUPE_HOLD) return { text: "", overlap: 0 };
+    return this.decide();
+  }
+
+  /**
+   * Ends the continuation.
+   *
+   * Whatever is still held back is released: a continuation too short to judge is the
+   * model's own text, and the user must not wait for text that may never come.
+   */
+  finish(): { text: string; overlap: number } {
+    if (this.open) return { text: "", overlap: 0 };
+    const held = this.held;
+    this.held = "";
+    if (!held) return { text: "", overlap: 0 };
+    const stripped = stripRepeatedPrefix(held, this.seam());
+    this.open = true;
+    return stripped;
+  }
+
+  /** Decides what the held-back text is: a repeat of the answer, or the model's own text. */
+  private decide(): { text: string; overlap: number } {
+    const held = this.held;
+    this.held = "";
+    const prior = this.full();
+    // The model started the answer again. The repeat is dropped as it arrives.
+    if (prior.length > held.length && held.length >= 12 && prior.startsWith(held)) {
+      this.replayAt = held.length;
+      return { text: "", overlap: held.length };
+    }
+    // The model continued at the seam: the overlap there is dropped.
+    const stripped = stripRepeatedPrefix(held, this.seam());
+    this.open = true;
+    return stripped;
+  }
+}
+
+/**
+ * Assumed context window for models whose real limit is not in the catalogue.
+ *
+ * This is not a limit on the conversation – it is only the point at which the context is
+ * condensed early, so a model that turns out to have a smaller window is still handled. The
+ * context itself is never capped: a task can be as long as it takes.
+ */
+const DEFAULT_CONTEXT_ASSUMPTION = 65_536;
+
+/**
+ * How many times the conversation is condensed before the oldest messages are simply dropped.
+ *
+ * There is no hard limit: each condensation makes the context smaller, so the work always
+ * continues. The counter only exists so the loop cannot spin forever on a provider that
+ * rejects every request for being too long.
+ */
+const MAX_COMPACTIONS = 100;
 
 /**
  * Yields the events of a provider stream until the turn's budget is spent.
@@ -483,16 +685,66 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   const convo = toOA(req.messages);
   let msgs: OAMsg[] = [buildSystem(), ...convo];
 
+  // The tail of the answer, when this segment continues one.
+  //
+  // A job's answer can be very long, so only its tail is carried into the next segment. The
+  // whole answer stays in the job's event log, where it is kept in full and saved at the end.
+  const carry = (req.carryText ?? "").trim();
+  /**
+   * The tail of the answer that is carried in the context of the next request.
+   *
+   * In a job it is *replaced* on every request, never added to. The context of a segment is
+   * therefore the same size however long the answer gets, which is what lets a task run for
+   * as long as it takes.
+   */
+  let carryTail = carry;
+  /** The instruction that goes with the tail. */
+  let carryInstruction = "";
+
+  /**
+   * The messages the provider is actually asked.
+   *
+   * In a job the carried tail is added here, at the very last moment, so it is never part of
+   * the memory of the conversation, never condensed by accident and never kept anywhere.
+   */
+  const context = (): OAMsg[] => {
+    if (!req.job) return msgs;
+    const out: OAMsg[] = msgs.slice();
+    if (carryTail.trim()) out.push({ role: "assistant", content: carryTail });
+    if (carryInstruction) out.push({ role: "user", content: carryInstruction });
+    return out;
+  };
+
+  /** Adds messages to the context of the conversation. */
+  const pushContext = (...items: OAMsg[]) => {
+    msgs.push(...items);
+  };
+
   // The memory block runs for every mode that has a session. In agent mode it carries the
   // tool transcript; in a plain chat it carries the answers, so a cut-off reply can be
   // continued from the exact character it stopped at.
   /** The tail of the previous answer, when this turn continues one. */
   let resumedTail = "";
-  if (req.sessionId) {
+  // A turn that continues another one is told where to pick up, and gets the text that has
+  // already been written, so a model that restarts from the top is caught and the duplicate is
+  // dropped. A job segment carries the whole answer; a plain Continue carries its tail.
+  const resumeInstruction = req.resume || req.priorText
+    ? RESUME_INSTRUCTION
+    : "";
+  if (req.job) {
+    // A job keeps its own memory: the task, the work that was done and the tail of the
+    // answer. The whole answer is not part of it – it is kept by the job, event by event –
+    // so the context of a segment is the same size however long the task runs.
+    const mem = (stored?.transcript ?? []) as OAMsg[];
+    msgs = [buildSystem(), ...(mem.length ? mem : (convo as OAMsg[]))];
+    carryInstruction = resumeInstruction;
+    // The plan and the todo list are part of the task, not of the message flow, so they are
+    // restored and shown to the user straight away.
+    if (restoredPlan.length && agent) yield { t: "plan", items: restoredPlan };
+    if (restoredTodos.length && agent) yield { t: "todos", items: restoredTodos };
+    if (stored?.goal && agent) yield { t: "goal", text: stored.goal };
+  } else if (req.sessionId) {
     const merged = mergeTranscript(stored?.transcript ?? [], req.messages, epoch, stored?.epoch ?? -1);
-    const resumeInstruction = req.resume
-      ? "Continue the task from exactly where you stopped. Do not repeat what you already did, do not restart the plan, do not ask what to do next – you already know what the task is."
-      : "";
     // What the previous answer already said, so a restart can be caught and dropped before
     // the user ever sees it twice.
     for (let i = (merged.base.length || 0) - 1; i >= 0; i--) {
@@ -515,6 +767,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       // Continue from the stored transcript, then add what is new. The stored transcript
       // holds every tool call the agent already made, so it knows what it has done.
       msgs = [buildSystem(), ...(merged.base as OAMsg[]), ...(merged.added as OAMsg[])];
+      // The carried tail goes after the transcript, so it is the newest thing the model has
+      // read and the answer continues from exactly there.
+      if (carry) msgs.push({ role: "assistant", content: carry });
     }
     if (resumeInstruction) msgs.push({ role: "user", content: resumeInstruction });
     // The plan and the todo list are part of the task, not of the message flow, so they are
@@ -524,6 +779,10 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       if (restoredTodos.length && agent) yield { t: "todos", items: restoredTodos };
       if (stored?.goal && agent) yield { t: "goal", text: stored.goal };
     }
+  } else if (resumeInstruction) {
+    // No session memory, but the turn continues one: the text so far is the last message, so
+    // the instruction is added to it.
+    msgs.push({ role: "user", content: resumeInstruction });
   }
 
   // Outside agent mode the loop is only allowed a handful of MCP round-trips, which is enough
@@ -541,13 +800,27 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   let usageOut = 0;
   let outChars = 0;
   /**
-   * The full text produced across every continuation of this turn.
+   * The text of the answer as far as this turn knows it.
    *
-   * When this request continues an earlier one, it is seeded with the tail of the answer that
-   * is already stored, so a model that restarts from the top is caught before the user sees
-   * the same text twice.
+   * It is used to recognise a repeat: a model that restarts the answer from the top is
+   * caught before the user ever sees the same text twice. Only the tail of it is kept, so
+   * the memory of a turn stays a fixed size however long the answer gets.
    */
-  let carried = resumedTail.slice(-DEDUPE_WINDOW * 2);
+  const prior = (req.priorText ?? resumedTail).trim() ? (req.priorText ?? resumedTail) : "";
+  let carried = prior.slice(-DEDUPE_WINDOW * 2);
+  /**
+   * The text this turn has written so far.
+   *
+   * It is kept so a model that restarts the answer from the top of what it wrote a moment
+   * ago can be caught: the repeat is compared against the whole answer, not only against
+   * the part that came before the turn.
+   */
+  let segmentText = "";
+  /** Adds the text of a turn to the answer, keeping only the tail of it. */
+  const carryMore = (text: string) => {
+    carried = (carried + text).slice(-DEDUPE_WINDOW * 2);
+  };
+
   /* ---------------------------------------------------------------- */
   /*  The time this turn has                                             */
   /* ---------------------------------------------------------------- */
@@ -594,7 +867,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
     await saveAgentSession({
       id: req.sessionId,
       epoch,
-      transcript: msgs.filter((m) => m.role !== "system") as AgentMessage[],
+      transcript: boundTranscript(msgs, !!req.job),
       plan,
       todos,
       goal,
@@ -737,10 +1010,18 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
    */
   const wrapUpForBudget = async function* (partial: string, pendingCalls: number): AsyncGenerator<Ev> {
     if (partial.trim() && pendingCalls === 0) {
-      msgs.push({ role: "assistant", content: partial });
-      carried += partial;
+      pushContext({ role: "assistant", content: partial });
+      carryMore(partial);
     }
-    yield { t: "notice", level: "warn", message: "This request reached its time budget – everything so far is saved. Press Continue and the task carries on from this exact point." };
+    // A job carries on by itself in the next segment, so it never asks the user to press
+    // Continue. A plain turn has no other way to go on, so it says what happened.
+    yield {
+      t: "notice",
+      level: "warn",
+      message: req.job
+        ? "This part of the task reached its time budget – it is saved and the task carries on automatically."
+        : "This request reached its time budget – everything so far is saved. Press Continue and the task carries on from this exact point.",
+    };
     yield { t: "budget", reason: "time", steps, continuations: conts };
     finishReason = "budget";
     await persist();
@@ -760,15 +1041,21 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       // still assume a conservative one, because "the request was rejected for being too long"
       // is far worse than condensing a little too early.
       const effectiveCtx = ctxLimit || DEFAULT_CONTEXT_ASSUMPTION;
-      const used = estimate(msgs);
-      if (used > effectiveCtx * 0.8 && compactions < 12) {
+      const used = estimate(context());
+      if (used > effectiveCtx * 0.8) {
         yield { t: "notice", level: "info", message: "Context is close to the model limit – condensing earlier content so the task can continue…" };
-        msgs = await compact(msgs, Math.floor(effectiveCtx * 0.5), req.model, signal);
+        try {
+          msgs = await compact(msgs, Math.floor(effectiveCtx * 0.5), req.model, signal);
+        } catch {
+          // The summary is written by the model itself, so it can fail when the provider is
+          // down. The task must not die for that, so the oldest messages are dropped instead.
+          msgs = hardTrim(msgs, Math.floor(effectiveCtx * 0.5));
+        }
         compactions++;
         yield { t: "compaction", before: used, after: estimate(msgs), level: "proactive" };
         await persist();
       }
-      const body: Record<string, unknown> = { messages: msgs };
+      const body: Record<string, unknown> = { messages: context() };
       if (req.options?.temperature != null) body.temperature = req.options.temperature;
       if (!textMode && toolDefs.length) {
         body.tools = toolDefs;
@@ -795,16 +1082,28 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         }
         const f = re.failures ?? [];
         if (re.status === 413 || (f.length && f.every((x) => x.kind === "context" || x.kind === "skipped") && f.some((x) => x.kind === "context"))) {
-          if (compactions < 12) {
+          if (compactions < MAX_COMPACTIONS) {
             yield { t: "notice", level: "warn", message: "The conversation exceeds the context window – condensing and retrying automatically…" };
-            const before = estimate(msgs);
+            const before = estimate(context());
             const budget = Math.max(2000, Math.floor(before * 0.5));
-            msgs = await compact(msgs, budget, req.model, signal);
+            try {
+              msgs = await compact(msgs, budget, req.model, signal);
+            } catch {
+              // The summary could not be written. Dropping the oldest messages keeps the
+              // request inside the window, so the task carries on instead of failing.
+              msgs = hardTrim(msgs, budget);
+            }
             compactions++;
             yield { t: "compaction", before, after: estimate(msgs), level: "reactive" };
             await persist();
             continue;
           }
+          // The provider still says the request is too long. The oldest messages are then
+          // dropped outright, so the task continues with less memory rather than failing.
+          msgs = hardTrim(msgs, Math.max(2000, Math.floor(effectiveCtx * 0.25)));
+          yield { t: "compaction", before: estimate(msgs), after: estimate(msgs), level: "reactive" };
+          await persist();
+          continue;
         }
         if (!textMode && f.some((x) => x.kind === "tools" || x.kind === "badrequest")) {
           textMode = true;
@@ -838,29 +1137,35 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       // A turn the user asked to continue is deduplicated exactly like an automatic one:
       // a model that restarts the answer from the top must never make the user read it twice.
       let contTurn = conts > 0 || !!req.resume;
-      let buffer = "";
+      // The guard knows the whole answer that was written before this turn, so a model that
+      // starts the answer again is caught however long the answer is. The text of this turn
+      // counts too: a model that restarts from the top of what it wrote a moment ago is
+      // caught just the same.
+      const repeat = contTurn ? new RepeatGuard(() => prior + segmentText, () => carried) : null;
       let released = false;
+      /** Whether the removal of the model's repeat has been reported already. */
+      let repeatAnnounced = false;
       try {
         for await (const ev of withDeadline(streamEvents(run.res), budgetReached, () => {
           budgetStop = true;
         })) {
           if (ev.type === "text") {
-            if (contTurn && !released) {
-              buffer += ev.d;
-              if (buffer.length < DEDUPE_HOLD) continue;
-              const stripped = stripRepeatedPrefix(buffer, carried);
-              buffer = "";
-              released = true;
-              if (stripped.overlap >= 12) {
-                yield { t: "notice", level: "info", message: `Removed ${stripped.overlap} repeated characters the model re-sent while resuming.`, transient: true };
+            if (repeat && !released) {
+              const kept = repeat.push(ev.d);
+              if (kept.overlap >= 12 && !repeatAnnounced) {
+                repeatAnnounced = true;
+                yield { t: "notice", level: "info", message: `Removed ${kept.overlap} repeated characters the model re-sent while resuming.`, transient: true };
               }
-              if (!stripped.text) continue;
-              acc += stripped.text;
-              outChars += stripped.text.length;
-              yield { t: "text", d: stripped.text };
+              if (!kept.text) continue;
+              released = true;
+              acc += kept.text;
+              segmentText += kept.text;
+              outChars += kept.text.length;
+              yield { t: "text", d: kept.text };
               continue;
             }
             acc += ev.d;
+            segmentText += ev.d;
             outChars += ev.d.length;
             yield { t: "text", d: ev.d };
           } else if (ev.type === "think") {
@@ -903,10 +1208,11 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       }
       // Text still held back for the de-duplication check is part of the answer; it is shown
       // and kept when the turn stops here, instead of being dropped.
-      if ((budgetStop || signal?.aborted) && !released && buffer) {
-        const held = stripRepeatedPrefix(buffer, carried);
+      if ((budgetStop || signal?.aborted) && repeat && !released) {
+        const held = repeat.finish();
         if (held.text) {
           acc += held.text;
+          segmentText += held.text;
           outChars += held.text.length;
           yield { t: "text", d: held.text };
         }
@@ -916,8 +1222,8 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         // The user stopped the turn, but what was already written is real work. Keep it, so
         // Continue resumes from here instead of writing the answer again from the top.
         if (acc.trim() && calls.size === 0) {
-          msgs.push({ role: "assistant", content: acc });
-          carried += acc;
+          pushContext({ role: "assistant", content: acc });
+          carryMore(acc);
         }
         await persist();
         break;
@@ -928,15 +1234,16 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       }
 
       // Release anything still held in the continuation buffer.
-      if (contTurn && !released && buffer) {
-        const stripped = stripRepeatedPrefix(buffer, carried);
-        buffer = "";
+      if (repeat && !released) {
+        const stripped = repeat.finish();
         released = true;
-        if (stripped.overlap >= 12) {
+        if (stripped.overlap >= 12 && !repeatAnnounced) {
+          repeatAnnounced = true;
           yield { t: "notice", level: "info", message: `Removed ${stripped.overlap} repeated characters the model re-sent while resuming.`, transient: true };
         }
         if (stripped.text) {
           acc += stripped.text;
+          segmentText += stripped.text;
           outChars += stripped.text.length;
           yield { t: "text", d: stripped.text };
         }
@@ -945,10 +1252,10 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       // A continuation that re-sent a whole block we already have is a loop, not progress.
       // Anything that is already in the answer is dropped so the user never sees it twice.
       if (contTurn && acc.trim().length >= 40 && carried.includes(acc.trim())) {
-        yield { t: "notice", level: "warn", message: "The model repeated itself while resuming – the duplicate was discarded and the answer was left as it was.", transient: true };
+        yield { t: "notice", level: "warn", message: "The model repeated itself while resuming – the duplicate was discarded and the answer was left as it was." };
         acc = "";
         outChars = Math.max(0, outChars - acc.length);
-        yield { t: "notice", level: "warn", message: "The model stopped producing new content. Press Continue to resume from here." };
+        if (!req.job) yield { t: "notice", level: "warn", message: "The model stopped producing new content. Press Continue to resume from here." };
         finishReason = reason || "stop";
         break;
       }
@@ -1050,9 +1357,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           results.push(`<tool_result name="${c.name}">\n${res.output}\n</tool_result>`);
         }
         if (nativeCalls.length) {
-          msgs.push({ role: "assistant", content: acc || null, tool_calls: nativeCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args || "{}" } })) }, ...toolMsgs);
+          pushContext({ role: "assistant", content: acc || null, tool_calls: nativeCalls.map((c) => ({ id: c.id, type: "function", function: { name: c.name, arguments: c.args || "{}" } })) }, ...toolMsgs);
         } else {
-          msgs.push({ role: "assistant", content: acc }, { role: "user", content: results.join("\n\n") });
+          pushContext({ role: "assistant", content: acc }, { role: "user", content: results.join("\n\n") });
         }
         // The step is done - remember it, so a task that is cut off here continues here.
         await persist();
@@ -1062,10 +1369,16 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
           if (!agent && finalTurns < 2) {
             finalTurns++;
             yield { t: "notice", level: "info", message: "Wrapping up – asking the model for its final answer." };
-            msgs.push({ role: "user", content: "You have used the tool calls you need. Give the user your final answer now, using what you learned. Do not call another tool." });
+            pushContext({ role: "user", content: "You have used the tool calls you need. Give the user your final answer now, using what you learned. Do not call another tool." });
             continue;
           }
-          yield { t: "notice", level: "warn", message: `Reached the step limit (${maxSteps}). Send "continue" to keep going.` };
+          yield {
+            t: "notice",
+            level: "warn",
+            message: req.job
+              ? `Reached the step limit (${maxSteps}) – the task carries on automatically from here.`
+              : `Reached the step limit (${maxSteps}). Send "continue" to keep going.`,
+          };
           finishReason = "step_limit";
           break;
         }
@@ -1079,11 +1392,21 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       //
       // The heuristic is evaluated against the **whole** answer, not just this turn: a fence
       // opened in the first turn and closed in the second is complete, and treating it as
-      // truncated would restart the answer forever.
+      // truncated would restart the answer forever. A job knows the whole answer, so it is
+      // used as it is; a plain turn only has the tail of it, which is what it checks.
       const whole = carried + acc;
-      const cutOff = reason === "length" || broke || (reason !== "tool_calls" && looksTruncated(whole));
+      const cutOff =
+        reason === "length" ||
+        broke ||
+        (reason !== "tool_calls" && (req.job ? looksTruncatedAfter(acc, prior) : looksTruncated(whole)));
       if (cutOff) {
         if (conts >= st.maxContinuations) {
+          // A job does not stop here: the next segment starts with a fresh count and carries
+          // on from the exact character this one stopped at.
+          if (req.job) {
+            finishReason = reason || "length";
+            break;
+          }
           yield { t: "notice", level: "warn", message: "Reached the auto-continue limit. Press Continue to resume from here." };
           finishReason = reason || "length";
           break;
@@ -1091,12 +1414,18 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         // A continuation that produces nothing new would loop forever.
         const produced = acc.trim().length;
         if (produced === 0) {
+          if (req.job) {
+            // The job's own stall guard decides whether to try again, so the turn stops here
+            // and the job carries on in the next segment.
+            finishReason = reason || "length";
+            break;
+          }
           yield { t: "notice", level: "warn", message: "The model stopped without producing any output. Press Continue to try again." };
           finishReason = reason || "stop";
           break;
         }
         conts++;
-        carried += acc;
+        carryMore(acc);
         yield {
           t: "notice",
           level: "info",
@@ -1105,11 +1434,27 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
             : `Output limit reached – continuing automatically (${conts})…`,
           transient: true,
         };
-        msgs.push({ role: "assistant", content: acc || "(…)" }, { role: "user", content: resumePrompt(carried) });
+        // The answer so far goes into the context of the next call. In a job only its tail
+        // does, and it replaces the tail that was there: the answer can be very long, and
+        // the whole of it in every request would build a request no model could accept.
+        if (req.job) {
+          carryTail = carried.slice(-CARRY_WINDOW);
+          carryInstruction = resumePrompt(carried);
+        } else {
+          msgs.push({ role: "assistant", content: acc || "(…)" }, { role: "user", content: resumePrompt(carried) });
+        }
         continue;
       }
 
       if (!acc.trim() && !outChars) {
+        // An empty answer from a continuation means the model has nothing left to add: the
+        // task is finished. A job ends here with what it has, rather than calling it an
+        // error and leaving the user with a failed turn.
+        if (req.job && contTurn) {
+          yield { t: "notice", level: "info", message: "The task is complete – the model had nothing more to add." };
+          finishReason = reason || "stop";
+          break;
+        }
         if (empty++ < 2) {
           yield { t: "notice", level: "warn", message: "Model returned an empty response – retrying…" };
           continue;
@@ -1118,7 +1463,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         return;
       }
       if (agent && !acc.trim() && steps > 0) {
-        msgs.push({ role: "user", content: "Provide your final answer now: summarise what was done, where the files are, and how to verify." });
+        pushContext({ role: "user", content: "Provide your final answer now: summarise what was done, where the files are, and how to verify." });
         if (empty++ < 3) continue;
       }
 
@@ -1132,7 +1477,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
         yield { t: "step", id: "verify", label: v.ok ? "Verification finished" : "Verification failed", detail: v.output.slice(0, 400), status: v.ok ? "done" : "error" };
         yield { t: "verification", output: v.output.slice(0, 8000), ok: v.ok };
         if (!v.ok) {
-          msgs.push({ role: "user", content: `The verifier reported problems:\n${v.output}\n\nFix them, then give the final answer.` });
+          pushContext({ role: "user", content: `The verifier reported problems:\n${v.output}\n\nFix them, then give the final answer.` });
           if (steps < maxSteps) {
             steps++;
             continue;
@@ -1141,9 +1486,9 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
       }
 
       finishReason = reason || "stop";
-      carried += acc;
+      carryMore(acc);
       // Keep the answer in the transcript so a continuation knows what was already said.
-      msgs.push({ role: "assistant", content: acc || "(no output)" });
+      pushContext({ role: "assistant", content: acc || "(no output)" });
       await persist();
       break;
     }
@@ -1156,7 +1501,7 @@ export async function* converse(req: ChatReq, signal?: AbortSignal): AsyncGenera
   }
   yield* flush();
   await persist();
-  const pt = usageIn || estimate(msgs);
+  const pt = usageIn || estimate(context());
   const ct = usageOut || Math.ceil(outChars / 3.6);
   const cost = estimateCost(lastModel || req.model, pt, ct);
   await recordRequest({ endpoint: "playground", requestedModel: req.model, provider: lastLabel?.providerName, model: lastLabel?.model, ok: true, latencyMs: Date.now() - started, promptTokens: pt, completionTokens: ct });

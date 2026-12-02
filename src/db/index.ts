@@ -182,3 +182,30 @@ export async function schemaReady(): Promise<boolean> {
 
 export { schema };
 export * as tables from "./schema";
+
+/**
+ * Runs a database call again when the connection was dropped.
+ *
+ * A pooled connection (Neon, Supabase, PgBouncer) can be closed by the pooler at any moment,
+ * and a query that is in flight when that happens fails even though the database is perfectly
+ * healthy. These calls are retried a few times, with a short pause in between, so a long turn
+ * is never lost to a hiccup in the connection.
+ */
+const TRANSIENT = /terminated unexpectedly|connection reset|ECONNRESET|ETIMEDOUT|EPIPE|timeout exceeded when trying to connect|server closed the connection|terminating connection/i;
+
+export async function withDbRetry<T>(fn: () => Promise<T>, tries = 4): Promise<T> {
+  let last: unknown;
+  for (let attempt = 0; attempt < tries; attempt++) {
+    try {
+      return await fn();
+    } catch (e) {
+      last = e;
+      const message = (e as Error)?.message ?? "";
+      const cause = (e as { cause?: { message?: string } })?.cause?.message ?? "";
+      if (!TRANSIENT.test(message) && !TRANSIENT.test(cause)) throw e;
+      if (attempt === tries - 1) break;
+      await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+    }
+  }
+  throw last;
+}

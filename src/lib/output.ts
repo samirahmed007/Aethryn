@@ -105,6 +105,56 @@ export function isOutputBudgetRejection(body: string, status?: number): boolean 
 }
 
 /**
+ * How many code fences a text opens.
+ *
+ * A fence only counts when it starts a line, so a fence that was opened in an earlier part
+ * of the answer and closed in this one is counted once, not twice.
+ */
+export function fenceCount(text: string): number {
+  return (text.match(/^```/gm) ?? []).length;
+}
+
+/**
+ * Whether an answer that carries on from another one stops in the middle of something.
+ *
+ * The code fences are counted over the **whole** answer – the earlier part and this one – so
+ * a fence opened in the first part and closed in this one means the answer is complete and
+ * must not be continued. Treating that as a cut-off would make the answer restart forever.
+ *
+ * The brackets and the last line are looked at in this part only, over a bounded window: a
+ * long answer of code has an unbalanced bracket count for as long as it runs, and that says
+ * nothing about whether it was cut off.
+ */
+export function looksTruncatedAfter(text: string, prior: string): boolean {
+  const t = text.trimEnd();
+  if (t.length < 120 && prior.length < 120) return false;
+
+  // The fences of the whole answer. The boundary is handled, so a fence that starts the
+  // first line of this part counts only when the earlier part ended with a line break.
+  const fences =
+    fenceCount(prior) + fenceCount(t) - (prior && !prior.endsWith("\n") && t.startsWith("```") ? 1 : 0);
+  if (fences % 2 === 1) return true;
+
+  // The brackets of the last part of the answer, over a bounded window.
+  const window = (prior.slice(-4000) + t).trimEnd();
+  const openers = (window.match(/[([{]/g) ?? []).length;
+  const closers = (window.match(/[)\]}]/g) ?? []).length;
+  if (openers - closers > 2) return true;
+
+  // The last non-empty line looks like it was cut in the middle of a word or a list item.
+  const last = t.split("\n").filter((l) => l.trim()).pop() ?? "";
+  if (!last) return false;
+  if (/[.!?)\]}`"']$/.test(last)) return false;
+  if (/[:>|-]$/.test(last.trim())) return false;
+  if (/[,;:]$/.test(last.trim())) return false;
+
+  // Ends mid-sentence without terminal punctuation and the paragraph is substantial.
+  if (last.trim().length > 40) return true;
+
+  return false;
+}
+
+/**
  * Heuristic detector for output that stopped mid-sentence.
  *
  * A provider that ends a stream without a `finish_reason` of "length" may still have cut
